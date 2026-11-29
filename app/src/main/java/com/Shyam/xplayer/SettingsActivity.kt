@@ -361,8 +361,20 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun showPrivacyPolicyDialog() {
+        val downloaderSection = if (BuildConfig.HAS_DOWNLOADER) {
+            """
+            3. Online Stream & Downloader
+            When you paste a URL in the Stream & Downloader screen, extraction and media downloading run directly on your device using yt-dlp and FFmpeg. X Player does not send your links, history, or personal data to any developer server.
+            """.trimIndent()
+        } else {
+            """
+            3. Offline Media Playback
+            X Player (Player-Only Edition) operates completely offline for local video and audio playback without any downloader add-on.
+            """.trimIndent()
+        }
+
         val policyText = """
-            X Player Privacy Policy (v1.4.0)
+            X Player Privacy Policy (v${BuildConfig.VERSION_NAME})
 
             1. Local Media Access
             X Player scans local video and audio files stored on your device solely to display folders, play media, and save your local resume positions. All playback history is stored locally on your device.
@@ -370,8 +382,7 @@ class SettingsActivity : AppCompatActivity() {
             2. Private Vault Security
             Videos moved to the Private Vault are encrypted locally using AES-256-GCM backed by Android KeyStore. Your PIN, recovery answer hash, and encrypted files never leave your device.
 
-            3. Online Stream & Downloader
-            When you paste a URL in the Stream & Downloader screen, extraction and media downloading run directly on your device using yt-dlp and FFmpeg. X Player does not send your links, history, or personal data to any developer server.
+            $downloaderSection
 
             4. Notifications & Background Playback
             Notification permission is used only to show media controls when playing music or background audio/podcasts.

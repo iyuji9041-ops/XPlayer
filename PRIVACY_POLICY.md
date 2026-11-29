@@ -1,7 +1,9 @@
 # Privacy Policy for X Player
 
 **Effective Date:** November 29, 2026  
-**App Package:** `com.Shyam.xplayer`
+**App Editions & Package IDs:**
+- **X Player Pro (Downloader Edition):** `com.xplayer.play`
+- **X Player (Player-Only Edition):** `com.zaswix.xplayer`
 
 X Player respects your privacy and is designed to operate completely on your device without ads, analytics SDKs, or cloud tracking.
 

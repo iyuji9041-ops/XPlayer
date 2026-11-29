@@ -14,11 +14,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.Shyam.xplayer"
+        applicationId = "com.zaswix.xplayer"
         minSdk = 26
         targetSdk = 37
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 6
+        versionName = "1.5.0"
 
         ndk {
             abiFilters.clear()
@@ -27,6 +27,20 @@ android {
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    flavorDimensions += "edition"
+    productFlavors {
+        create("downloader") {
+            dimension = "edition"
+            applicationId = "com.xplayer.play"
+            buildConfigField("boolean", "HAS_DOWNLOADER", "true")
+        }
+        create("playerOnly") {
+            dimension = "edition"
+            applicationId = "com.zaswix.xplayer"
+            buildConfigField("boolean", "HAS_DOWNLOADER", "false")
         }
     }
 
@@ -46,6 +60,7 @@ android {
     buildFeatures {
         viewBinding = true
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -89,11 +104,11 @@ dependencies {
     implementation(libs.fmmr.core)
     implementation(libs.fmmr.native)
 
-    // yt-dlp & FFmpeg native runtime
-    implementation(libs.youtubedl.library)
-    implementation(libs.youtubedl.common)
-    implementation(libs.youtubedl.ffmpeg)
-    implementation(libs.okhttp)
+    // yt-dlp & FFmpeg native runtime (Downloader Edition only)
+    "downloaderImplementation"(libs.youtubedl.library)
+    "downloaderImplementation"(libs.youtubedl.common)
+    "downloaderImplementation"(libs.youtubedl.ffmpeg)
+    "downloaderImplementation"(libs.okhttp)
 
     // Jetpack Compose
     val composeBom = platform(libs.compose.bom)

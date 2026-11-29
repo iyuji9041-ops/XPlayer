@@ -26,12 +26,19 @@ jobs:
         with:
           gradle-version: '9.6.0'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Build Debug APKs (Downloader & Player-Only)
+        run: gradle assembleDownloaderDebug assemblePlayerOnlyDebug --no-daemon --stacktrace
 
-      - name: Upload Debug APK Artifact
+      - name: Package Debug Artifacts
+        run: |
+          mkdir -p build-artifacts
+          cp app/build/outputs/apk/downloader/debug/*.apk build-artifacts/XPlayer-Downloader-com.xplayer.play-debug.apk
+          cp app/build/outputs/apk/playerOnly/debug/*.apk build-artifacts/XPlayer-PlayerOnly-com.zaswix.xplayer-debug.apk
+          ls -lh build-artifacts/
+
+      - name: Upload Debug APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: XPlayer-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: XPlayer-debug-apks
+          path: build-artifacts/*.apk
           retention-days: 14

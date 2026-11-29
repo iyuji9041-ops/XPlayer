@@ -28,16 +28,24 @@ jobs:
         with:
           gradle-version: '9.6.0'
 
-      - name: Build Release and Debug APKs
-        run: gradle assembleRelease assembleDebug --no-daemon --stacktrace
+      - name: Build Release and Debug APKs (Both Editions)
+        run: gradle assembleDownloaderRelease assemblePlayerOnlyRelease assembleDownloaderDebug assemblePlayerOnlyDebug --no-daemon --stacktrace
+
+      - name: Prepare Named Release APKs
+        run: |
+          mkdir -p release-apks
+          TAG="${GITHUB_REF_NAME:-latest}"
+          cp app/build/outputs/apk/downloader/release/*.apk "release-apks/XPlayer-Downloader-com.xplayer.play-${TAG}-release.apk"
+          cp app/build/outputs/apk/playerOnly/release/*.apk "release-apks/XPlayer-PlayerOnly-com.zaswix.xplayer-${TAG}-release.apk"
+          cp app/build/outputs/apk/downloader/debug/*.apk "release-apks/XPlayer-Downloader-com.xplayer.play-${TAG}-debug.apk"
+          cp app/build/outputs/apk/playerOnly/debug/*.apk "release-apks/XPlayer-PlayerOnly-com.zaswix.xplayer-${TAG}-debug.apk"
+          ls -lh release-apks/
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: XPlayer-APKs
-          path: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
+          name: XPlayer-Release-APKs
+          path: release-apks/*.apk
           retention-days: 14
 
       - name: Create GitHub Release
@@ -48,6 +56,4 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
-          files: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
+          files: release-apks/*.apk

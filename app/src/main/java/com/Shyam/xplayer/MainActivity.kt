@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import com.Shyam.xplayer.bridge.DownloaderBridge
 import com.Shyam.xplayer.music.MusicPlayerManager
 import com.Shyam.xplayer.music.MusicTrack
 import com.Shyam.xplayer.ui.FullMusicPlayerSheet
@@ -87,17 +88,22 @@ data class DownloadedMediaItem(
     val isAudio: Boolean
 )
 
+private enum class DockTabId { VIDEOS, DOWNLOADS, MUSIC }
+
 private data class MainDockTab(
+    val id: DockTabId,
     val label: String,
     val title: String,
     @param:DrawableRes val iconRes: Int
 )
 
-private val MAIN_DOCK_TABS = listOf(
-    MainDockTab("Videos", "Video Folders", R.drawable.ic_nav_home),
-    MainDockTab("Downloads", "Downloads", R.drawable.ic_nav_download),
-    MainDockTab("Music", "Music Player", R.drawable.ic_music)
-)
+private val MAIN_DOCK_TABS = buildList {
+    add(MainDockTab(DockTabId.VIDEOS, "Videos", "Video Folders", R.drawable.ic_nav_home))
+    if (BuildConfig.HAS_DOWNLOADER) {
+        add(MainDockTab(DockTabId.DOWNLOADS, "Downloads", "Downloads", R.drawable.ic_nav_download))
+    }
+    add(MainDockTab(DockTabId.MUSIC, "Music", "Music Player", R.drawable.ic_music))
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -186,16 +192,19 @@ class MainActivity : ComponentActivity() {
                         showFullMusicSheet = true
                     },
                     onOpenDownloader = {
-                        startActivity(Intent(this, OnlineStreamActivity::class.java))
+                        if (BuildConfig.HAS_DOWNLOADER) {
+                            DownloaderBridge.openDownloader(this)
+                        }
                     },
                     onOpenSettings = {
                         startActivity(Intent(this, SettingsActivity::class.java))
                     },
                     onRefreshTab = { tabIndex ->
-                        when (tabIndex) {
-                            0 -> loadFolders()
-                            1 -> loadDownloads()
-                            2 -> loadMusic()
+                        when (MAIN_DOCK_TABS.getOrNull(tabIndex)?.id) {
+                            DockTabId.VIDEOS -> loadFolders()
+                            DockTabId.DOWNLOADS -> if (BuildConfig.HAS_DOWNLOADER) loadDownloads()
+                            DockTabId.MUSIC -> loadMusic()
+                            null -> Unit
                         }
                     }
                 )
@@ -225,13 +234,17 @@ class MainActivity : ComponentActivity() {
         }
         if (checkPermissions()) {
             loadFolders()
-            loadDownloads()
+            if (BuildConfig.HAS_DOWNLOADER) {
+                loadDownloads()
+            }
         }
     }
 
     private fun loadAllTabs() {
         loadFolders()
-        loadDownloads()
+        if (BuildConfig.HAS_DOWNLOADER) {
+            loadDownloads()
+        }
         loadMusic()
     }
 
@@ -587,15 +600,17 @@ private fun XPlayerMainScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.width(8.dp))
+                    if (BuildConfig.HAS_DOWNLOADER) {
+                        Spacer(modifier = Modifier.width(8.dp))
 
-                    HeaderCircleButton(palette = palette, onClick = onOpenDownloader) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_link),
-                            contentDescription = "Stream & Download",
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(19.dp)
-                        )
+                        HeaderCircleButton(palette = palette, onClick = onOpenDownloader) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_link),
+                                contentDescription = "Stream & Download",
+                                tint = palette.textPrimary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.width(8.dp))
@@ -663,15 +678,15 @@ private fun XPlayerMainScreen(
                     }
                 }
 
-                // Fast HorizontalPager across the 3 tabs
+                // Fast HorizontalPager across tabs
                 HorizontalPager(
                     state = pagerState,
-                    beyondViewportPageCount = 2,
+                    beyondViewportPageCount = MAIN_DOCK_TABS.size,
                     modifier = Modifier.weight(1f)
                 ) { page ->
                     val q = searchQuery.trim().lowercase()
-                    when (page) {
-                        0 -> {
+                    when (MAIN_DOCK_TABS[page].id) {
+                        DockTabId.VIDEOS -> {
                             val filtered = remember(folders.size, folders.toList(), q) {
                                 if (q.isEmpty()) folders else folders.filter { it.name.lowercase().contains(q) }
                             }
@@ -683,10 +698,10 @@ private fun XPlayerMainScreen(
                                 onOpenFolder = onOpenFolder,
                                 onExcludeFolder = onExcludeFolder,
                                 onRequestDeleteFolder = { pendingFolderDeleteConfirm = it },
-                                onRefresh = { onRefreshTab(0) }
+                                onRefresh = { onRefreshTab(page) }
                             )
                         }
-                        1 -> {
+                        DockTabId.DOWNLOADS -> {
                             val filtered = remember(downloads.size, downloads.toList(), q) {
                                 if (q.isEmpty()) downloads else downloads.filter { it.name.lowercase().contains(q) }
                             }
@@ -700,7 +715,7 @@ private fun XPlayerMainScreen(
                                 onOpenDownloader = onOpenDownloader
                             )
                         }
-                        else -> {
+                        DockTabId.MUSIC -> {
                             val filtered = remember(musicTracks.size, musicTracks.toList(), q) {
                                 if (q.isEmpty()) musicTracks else musicTracks.filter {
                                     it.title.lowercase().contains(q) || it.artist.lowercase().contains(q)
