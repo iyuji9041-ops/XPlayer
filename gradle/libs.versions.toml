@@ -14,7 +14,7 @@ lifecycle = "2.11.1"
 coroutines = "1.11.0"
 libvlc = "3.7.8"
 glide = "4.16.0"
-fmmr = "1.0.15"
+fmmr = "1.0.23"
 youtubedl = "0.18.1"
 okhttp = "4.12.0"
 coil = "2.7.0"
@@ -40,8 +40,7 @@ compose-foundation = { module = "androidx.compose.foundation:foundation" }
 libvlc-all = { module = "org.videolan.android:libvlc-all", version.ref = "libvlc" }
 glide = { module = "com.github.bumptech.glide:glide", version.ref = "glide" }
 fmmr-core = { module = "com.github.wseemann:FFmpegMediaMetadataRetriever-core", version.ref = "fmmr" }
-fmmr-arm64 = { module = "com.github.wseemann:FFmpegMediaMetadataRetriever-native-arm64-v8a", version.ref = "fmmr" }
-fmmr-armv7 = { module = "com.github.wseemann:FFmpegMediaMetadataRetriever-native-armeabi-v7a", version.ref = "fmmr" }
+fmmr-native = { module = "com.github.wseemann:FFmpegMediaMetadataRetriever-native", version.ref = "fmmr" }
 
 youtubedl-library = { module = "io.github.junkfood02.youtubedl-android:library", version.ref = "youtubedl" }
 youtubedl-common = { module = "io.github.junkfood02.youtubedl-android:common", version.ref = "youtubedl" }

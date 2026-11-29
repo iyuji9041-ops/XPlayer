@@ -87,8 +87,7 @@ dependencies {
     // Media thumbnails & metadata
     implementation(libs.glide)
     implementation(libs.fmmr.core)
-    implementation(libs.fmmr.arm64)
-    implementation(libs.fmmr.armv7)
+    implementation(libs.fmmr.native)
 
     // yt-dlp & FFmpeg native runtime
     implementation(libs.youtubedl.library)
