@@ -245,10 +245,12 @@ class SettingsActivity : AppCompatActivity() {
 
         // 14. Switches
         val switchBgAudio = findViewById<SwitchCompat>(R.id.switchBgAudio)
+        val switchFastSeek = findViewById<SwitchCompat>(R.id.switchFastSeek)
         val switchBoost = findViewById<SwitchCompat>(R.id.switchBoost)
         val switchQuickPanel = findViewById<SwitchCompat>(R.id.switchQuickPanel)
 
         switchBgAudio.isChecked = sharedPref.getBoolean("bg_audio", false)
+        switchFastSeek?.isChecked = sharedPref.getBoolean("fast_seek", true)
         switchBoost.isChecked = sharedPref.getBoolean("audio_boost", false)
         switchQuickPanel?.isChecked = sharedPref.getBoolean("quick_panel_enabled", true)
 
@@ -257,6 +259,15 @@ class SettingsActivity : AppCompatActivity() {
             Toast.makeText(
                 this,
                 if (isChecked) "Videos will open in Background Audio mode" else "Background Audio auto-start disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        switchFastSeek?.setOnCheckedChangeListener { _, isChecked ->
+            editor.putBoolean("fast_seek", isChecked).apply()
+            Toast.makeText(
+                this,
+                if (isChecked) "Fast keyframe seeking enabled" else "Exact seeking enabled",
                 Toast.LENGTH_SHORT
             ).show()
         }

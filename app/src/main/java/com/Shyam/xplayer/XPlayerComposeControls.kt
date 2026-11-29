@@ -120,8 +120,16 @@ fun XPlayerComposeControls(
     var currentTime by remember { mutableLongStateOf(0L) }
     var totalTime by remember { mutableLongStateOf(0L) }
     var isDraggingSlider by remember { mutableStateOf(false) }
+    var lastSeekAtMs by remember { mutableLongStateOf(0L) }
     var isPlayReadyState by remember { mutableStateOf(player?.isPlaying ?: false) }
     var currentRate by remember { mutableFloatStateOf(player?.rate ?: 1.0f) }
+
+    fun performFastSeek(targetMs: Long) {
+        val clamped = if (totalTime > 0L) targetMs.coerceIn(0L, totalTime) else targetMs.coerceAtLeast(0L)
+        lastSeekAtMs = System.currentTimeMillis()
+        currentTime = clamped
+        player?.time = clamped
+    }
 
     // Feedback overlay states
     var swipeFeedbackText by remember { mutableStateOf("") }
@@ -135,14 +143,15 @@ fun XPlayerComposeControls(
     LaunchedEffect(player, isAudioOnly) {
         while (true) {
             if (player != null) {
-                if (!isDraggingSlider) {
+                val sinceSeek = System.currentTimeMillis() - lastSeekAtMs
+                if (!isDraggingSlider && sinceSeek > 650L) {
                     currentTime = player.time.coerceAtLeast(0L)
                 }
                 totalTime = player.length.coerceAtLeast(0L)
                 isPlayReadyState = player.isPlaying
                 currentRate = player.rate
             }
-            delay(400L)
+            delay(350L)
         }
     }
 
@@ -245,12 +254,12 @@ fun XPlayerComposeControls(
                             val seekSec = doubleTapSeekMs / 1000
                             if (offset.x < size.width / 2) {
                                 val target = (currentPos - doubleTapSeekMs).coerceAtLeast(0L)
-                                player?.time = target
+                                performFastSeek(target)
                                 swipeFeedbackText = "-${seekSec}s"
                             } else {
                                 val maxDur = if (totalTime > 0L) totalTime else Long.MAX_VALUE
                                 val target = (currentPos + doubleTapSeekMs).coerceAtMost(maxDur)
-                                player?.time = target
+                                performFastSeek(target)
                                 swipeFeedbackText = "+${seekSec}s"
                             }
                             showFeedback = true
@@ -296,8 +305,7 @@ fun XPlayerComposeControls(
                         onDragEnd = {
                             showFeedback = false
                             if (swipeDirection == 1) {
-                                player?.time = targetSeekPos
-                                currentTime = targetSeekPos
+                                performFastSeek(targetSeekPos)
                             }
                             swipeDirection = 0
                         },
@@ -486,7 +494,7 @@ fun XPlayerComposeControls(
                     },
                     onValueChangeFinished = {
                         isDraggingSlider = false
-                        player?.time = currentTime
+                        performFastSeek(currentTime)
                     },
                     modifier = Modifier
                         .weight(1f)

@@ -81,6 +81,7 @@ class PlayerActivity : AppCompatActivity() {
     private var areViewsAttached = false
 
     private var appliedSubtitleSizeIndex = -1
+    private var appliedFastSeek: Boolean? = null
     private var currentVideoPath: String? = null
 
     private val sleepHandler = Handler(Looper.getMainLooper())
@@ -1025,6 +1026,8 @@ class PlayerActivity : AppCompatActivity() {
             val sharedPrefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
             val hwMode = sharedPrefs.getInt("hw_decoder_mode", 0)
             media.setHWDecoderEnabled(hwMode == 0, false)
+            val fastSeek = sharedPrefs.getBoolean("fast_seek", true)
+            media.addOption(if (fastSeek) ":input-fast-seek" else ":no-input-fast-seek")
 
             val resumeMode = sharedPrefs.getInt("auto_resume_mode", 0)
             val savedTime = overrideStartTimeMs ?: PlaybackProgressStore.getSavedPosition(this, path)
@@ -1058,12 +1061,15 @@ class PlayerActivity : AppCompatActivity() {
     private fun buildLibVlcArgs(): ArrayList<String> {
         val sharedPrefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
         val subSizeIdx = sharedPrefs.getInt("subtitle_size", 1).coerceIn(0, 3)
+        val fastSeek = sharedPrefs.getBoolean("fast_seek", true)
         appliedSubtitleSizeIndex = subSizeIdx
+        appliedFastSeek = fastSeek
 
         return ArrayList<String>().apply {
             add("--vout=android-display")
             add("--drop-late-frames")
             add("--skip-frames")
+            add(if (fastSeek) "--input-fast-seek" else "--no-input-fast-seek")
             if (subSizeIdx != 1) {
                 val relFontSize = when (subSizeIdx) {
                     0 -> "22"
@@ -1184,7 +1190,10 @@ class PlayerActivity : AppCompatActivity() {
         settingsVersionState.intValue++
         val sharedPref = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
         val subSizeIdx = sharedPref.getInt("subtitle_size", 1).coerceIn(0, 3)
-        if (appliedSubtitleSizeIndex != -1 && subSizeIdx != appliedSubtitleSizeIndex) {
+        val fastSeek = sharedPref.getBoolean("fast_seek", true)
+        if ((appliedSubtitleSizeIndex != -1 && subSizeIdx != appliedSubtitleSizeIndex) ||
+            (appliedFastSeek != null && fastSeek != appliedFastSeek)
+        ) {
             rebuildLibVlcAtCurrentPosition()
             return
         }
