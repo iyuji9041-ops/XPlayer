@@ -6,425 +6,608 @@ import com.Shyam.xplayer.model.YouTubeAudioQuality
 import com.Shyam.xplayer.model.YouTubeSubtitle
 import com.Shyam.xplayer.model.YouTubeVideoItem
 import com.Shyam.xplayer.model.YouTubeVideoQuality
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
-import com.yausername.youtubedl_android.mapper.VideoInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object ExtractionEngine {
 
-  private const val TAG = "ExtractionEngine"
-  private val extractionCache = ConcurrentHashMap<String, YouTubeVideoItem>()
-  private val httpClient = OkHttpClient.Builder()
-    .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(20, TimeUnit.SECONDS)
-    .build()
+    private const val TAG = "ExtractionEngine"
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-  fun getCached(url: String): YouTubeVideoItem? {
-    val clean = sanitizeUrl(url)
-    return extractionCache[clean] ?: extractionCache[url]
-  }
+    private val extractionCache = ConcurrentHashMap<String, YouTubeVideoItem>()
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
 
-  /**
-   * Cleans and sanitizes links from YouTube, TikTok, Instagram, Twitter/X, and other platforms.
-   */
-  fun sanitizeUrl(input: String): String {
-    var s = input.trim()
-    s = s.trim('\'', '"', '<', '>', '`', ' ', '\t', '\n')
-
-    if (s.contains("http://") || s.contains("https://")) {
-      val url = if (s.startsWith("http")) s else "https://" + s.substringAfter("://")
-      if (url.contains("youtu.be/")) {
-        val id = url.substringAfter("youtu.be/").substringBefore("?").substringBefore("&").substringBefore("/")
-        return "https://www.youtube.com/watch?v=$id"
-      }
-      if (url.contains("youtube.com/shorts/")) {
-        val id = url.substringAfter("youtube.com/shorts/").substringBefore("?").substringBefore("&").substringBefore("/")
-        return "https://www.youtube.com/watch?v=$id"
-      }
-      return url
+    fun ensureInitialized(context: Context) {
+        val appCtx = context.applicationContext
+        runCatching { YoutubeDL.getInstance().init(appCtx) }
+        runCatching { FFmpeg.getInstance().init(appCtx) }
     }
 
-    if (s.contains("youtu.be/")) {
-      val id = s.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
-      return "https://www.youtube.com/watch?v=$id"
-    }
-    if (s.contains("shorts/")) {
-      val id = s.substringAfter("shorts/").substringBefore("?").substringBefore("&")
-      return "https://www.youtube.com/watch?v=$id"
+    fun getInstalledVersion(context: Context): String {
+        ensureInitialized(context)
+        return runCatching { YoutubeDL.getInstance().version(context.applicationContext) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: "Built-in"
     }
 
-    val idCandidate = s.substringBefore("?").substringBefore("&").trim('-', '_', '\'')
-    if (idCandidate.length in 10..12 && idCandidate.matches(Regex("[a-zA-Z0-9_-]+"))) {
-      return "https://www.youtube.com/watch?v=$idCandidate"
+    fun getCached(url: String): YouTubeVideoItem? {
+        val clean = sanitizeUrl(url)
+        return extractionCache[clean] ?: extractionCache[url]
     }
 
-    if (s.startsWith("www.") || s.contains(".com") || s.contains(".org") || s.contains(".net")) {
-      return "https://$s"
-    }
+    fun sanitizeUrl(input: String): String {
+        val s = input.trim().trim('\'', '"', '<', '>', '`', ' ', '\t', '\n')
 
-    return s
-  }
-
-  suspend fun extract(context: Context, rawUrl: String): YouTubeVideoItem = extractMediaInfo(context, rawUrl)
-
-  /**
-   * Extracts media metadata, available video resolutions, and audio streams
-   * using the native yt-dlp extraction engine with online stream fallback.
-   */
-  suspend fun extractMediaInfo(context: Context, rawUrl: String): YouTubeVideoItem = withContext(Dispatchers.IO) {
-    val cleanUrl = sanitizeUrl(rawUrl)
-    val cached = extractionCache[cleanUrl] ?: extractionCache[rawUrl]
-    if (cached != null) {
-      return@withContext cached
-    }
-
-    val ytId = when {
-      cleanUrl.contains("v=") -> cleanUrl.substringAfter("v=").substringBefore("&")
-      cleanUrl.contains("youtu.be/") -> cleanUrl.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
-      cleanUrl.contains("shorts/") -> cleanUrl.substringAfter("shorts/").substringBefore("?").substringBefore("&")
-      else -> null
-    }
-    val defaultThumbnail = if (ytId != null) "https://img.youtube.com/vi/$ytId/hqdefault.jpg" else ""
-
-    var lastException: Throwable? = null
-
-    // 1. Attempt native yt-dlp extraction
-    try {
-      try {
-        YoutubeDL.getInstance().init(context.applicationContext)
-      } catch (_: Throwable) {}
-
-      val request = YoutubeDLRequest(cleanUrl).apply {
-        addOption("--no-mtime")
-        addOption("--no-playlist")
-        addOption("--socket-timeout", "15")
-        addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        addOption("--no-check-certificates")
-        addOption("--no-warnings")
-        addOption("--geo-bypass")
-      }
-      val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
-
-      val durationMs = (info.duration?.toLong() ?: 0L) * 1000L
-      val durationSec = (durationMs / 1000L).coerceAtLeast(1L)
-      val title = info.title?.takeIf { it.isNotBlank() }
-        ?: if (ytId != null) "YouTube Video ($ytId)"
-        else "Online Media Video"
-      val uploader = info.uploader ?: info.uploaderId ?: "Online Creator"
-      val thumbnail = info.thumbnail?.takeIf { it.isNotBlank() } ?: defaultThumbnail
-
-      val videoQualities = mutableListOf<YouTubeVideoQuality>()
-      val audioQualities = mutableListOf<YouTubeAudioQuality>()
-      var progressiveStreamUrl: String? = null
-
-      info.formats?.forEach { fmt ->
-        val url = fmt.url ?: return@forEach
-        val height = fmt.height
-        val ext = fmt.ext?.lowercase() ?: "mp4"
-
-        val isStoryboard = ext == "mhtml" || fmt.formatNote?.contains("storyboard", true) == true || url.contains("storyboard")
-        val isVideo = !fmt.vcodec.isNullOrEmpty() && fmt.vcodec != "none" && !isStoryboard
-        val isAudioOnly = (fmt.vcodec.isNullOrEmpty() || fmt.vcodec == "none") &&
-                          ((!fmt.acodec.isNullOrEmpty() && fmt.acodec != "none") || ext == "m4a" || ext == "mp3" || ext == "opus") &&
-                          !isStoryboard
-
-        if (isVideo && height != null && height >= 144) {
-          if (progressiveStreamUrl == null && !fmt.acodec.isNullOrEmpty() && fmt.acodec != "none") {
-            progressiveStreamUrl = url
-          }
-
-          var fileSize = fmt.fileSize ?: fmt.fileSizeApproximate ?: 0L
-          if (fileSize <= 0L) {
-            val tbr = fmt.tbr?.toDouble() ?: 0.0
-            if (tbr > 0.0 && durationSec > 0L) {
-              fileSize = ((tbr * 1024.0 / 8.0) * durationSec).toLong()
+        if (s.contains("http://") || s.contains("https://")) {
+            val url = if (s.startsWith("http")) s else "https://" + s.substringAfter("://")
+            if (url.contains("youtu.be/")) {
+                val id = url.substringAfter("youtu.be/").substringBefore("?").substringBefore("&").substringBefore("/")
+                return "https://www.youtube.com/watch?v=$id"
             }
-          }
-          if (fileSize <= 0L && durationSec > 0L) {
-            val estBitrateKbps = when {
-              height >= 2160 -> 18000.0
-              height >= 1440 -> 9000.0
-              height >= 1080 -> 4000.0
-              height >= 720  -> 2200.0
-              height >= 480  -> 1100.0
-              height >= 360  -> 650.0
-              else           -> 350.0
+            if (url.contains("youtube.com/shorts/")) {
+                val id = url.substringAfter("youtube.com/shorts/").substringBefore("?").substringBefore("&").substringBefore("/")
+                return "https://www.youtube.com/watch?v=$id"
             }
-            fileSize = ((estBitrateKbps * 1024.0 / 8.0) * durationSec).toLong()
-          }
-
-          val label = "${height}p ${if (height >= 2160) "4K UHD" else if (height >= 1440) "2K QHD" else if (height >= 1080) "Full HD" else if (height >= 720) "HD" else "SD"}"
-          videoQualities.add(
-            YouTubeVideoQuality(
-              qualityLabel = label,
-              height = height,
-              format = "MP4 ($ext)",
-              approximateSizeBytes = fileSize,
-              streamUrl = url,
-              formatId = fmt.formatId ?: ""
-            )
-          )
+            return url
         }
 
-        if (isAudioOnly) {
-          val rawAbr = fmt.abr?.toInt() ?: fmt.tbr?.toInt() ?: 128
-          val formatName = if (ext.contains("m4a") || ext.contains("aac")) "M4A" else if (ext.contains("opus")) "OPUS" else "MP3"
-          val audioLabel = "${rawAbr} kbps ${formatName}"
-
-          var audioSize = fmt.fileSize ?: fmt.fileSizeApproximate ?: 0L
-          if (audioSize <= 0L && rawAbr > 0 && durationSec > 0L) {
-            audioSize = ((rawAbr * 1024L / 8L) * durationSec)
-          }
-          if (audioSize <= 0L && durationSec > 0L) {
-            audioSize = (128L * 1024L / 8L) * durationSec
-          }
-
-          audioQualities.add(
-            YouTubeAudioQuality(
-              qualityLabel = audioLabel,
-              bitrateKbps = rawAbr,
-              format = formatName,
-              approximateSizeBytes = audioSize,
-              streamUrl = url,
-              formatId = fmt.formatId ?: ""
-            )
-          )
+        if (s.contains("youtu.be/")) {
+            val id = s.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
+            return "https://www.youtube.com/watch?v=$id"
         }
-      }
+        if (s.contains("shorts/")) {
+            val id = s.substringAfter("shorts/").substringBefore("?").substringBefore("&")
+            return "https://www.youtube.com/watch?v=$id"
+        }
 
-      val distinctVideo = videoQualities
-        .distinctBy { it.height }
-        .sortedByDescending { it.height }
-        .filter { it.height >= 144 }
+        val idCandidate = s.substringBefore("?").substringBefore("&").trim('-', '_', '\'')
+        if (idCandidate.length in 10..12 && idCandidate.matches(Regex("[a-zA-Z0-9_-]+"))) {
+            return "https://www.youtube.com/watch?v=$idCandidate"
+        }
 
-      val distinctAudio = audioQualities
-        .distinctBy { it.bitrateKbps }
-        .sortedByDescending { it.bitrateKbps }
+        if (s.startsWith("www.") || s.contains(".com") || s.contains(".org") || s.contains(".net")) {
+            return "https://$s"
+        }
 
-      val directStream = progressiveStreamUrl ?: distinctVideo.firstOrNull()?.streamUrl ?: info.url ?: cleanUrl
-
-      // If video has audio inside progressive stream but no separate audio formats (e.g., Instagram Reels)
-      val finalAudioQualities = if (distinctAudio.isNotEmpty()) {
-        distinctAudio
-      } else {
-        val approxAudioSize = if (durationSec > 0L) ((160 * 1024L / 8L) * durationSec) else 0L
-        listOf(
-          YouTubeAudioQuality(
-            qualityLabel = "Original Studio Audio (M4A)",
-            bitrateKbps = 160,
-            format = "M4A",
-            approximateSizeBytes = approxAudioSize,
-            streamUrl = directStream,
-            formatId = "m4a"
-          ),
-          YouTubeAudioQuality(
-            qualityLabel = "High Quality Audio (MP3)",
-            bitrateKbps = 192,
-            format = "MP3",
-            approximateSizeBytes = if (durationSec > 0L) ((192 * 1024L / 8L) * durationSec) else 0L,
-            streamUrl = directStream,
-            formatId = "mp3"
-          )
-        )
-      }
-
-      if (distinctVideo.isNotEmpty()) {
-        val resultItem = YouTubeVideoItem(
-          id = "ytdlp_${System.currentTimeMillis()}",
-          title = title,
-          author = uploader,
-          durationMs = durationMs,
-          viewsCount = "Direct Stream",
-          thumbnailUrl = thumbnail,
-          streamUrl = directStream,
-          videoQualities = distinctVideo,
-          audioQualities = finalAudioQualities,
-          subtitles = listOf(
-            YouTubeSubtitle("English (CC)", "en", "embedded_en"),
-            YouTubeSubtitle("Hindi (हिंदी Subtitles)", "hi", "embedded_hi")
-          ),
-          sourceUrl = cleanUrl
-        )
-        extractionCache[cleanUrl] = resultItem
-        extractionCache[rawUrl] = resultItem
-        return@withContext resultItem
-      }
-    } catch (e: Throwable) {
-      Log.w(TAG, "yt-dlp primary extraction note: ${e.message}")
-      lastException = e
+        return s
     }
 
-    // 2. Invidious API fallback for YouTube links
-    if (ytId != null) {
-      try {
-        val invidiousUrls = listOf(
-          "https://inv.tux.pizza/api/v1/videos/$ytId",
-          "https://invidious.nerdvpn.de/api/v1/videos/$ytId"
-        )
-        for (apiUrl in invidiousUrls) {
-          try {
-            val req = Request.Builder().url(apiUrl).build()
-            val resp = httpClient.newCall(req).execute()
-            if (resp.isSuccessful && resp.body != null) {
-              val bodyStr = resp.body!!.string()
-              val json = JSONObject(bodyStr)
-              val title = json.optString("title", "YouTube Video ($ytId)")
-              val author = json.optString("author", "YouTube Creator")
-              val lengthSec = json.optLong("lengthSeconds", 180L).coerceAtLeast(1L)
-              val durationMs = lengthSec * 1000L
+    suspend fun extract(context: Context, rawUrl: String): YouTubeVideoItem = extractMediaInfo(context, rawUrl)
 
-              val videoQualities = mutableListOf<YouTubeVideoQuality>()
-              val formatStreams = json.optJSONArray("formatStreams")
-              var bestStreamUrl = ""
+    private fun fetchContentLength(url: String, headers: Map<String, String> = emptyMap()): Long {
+        if (!url.startsWith("http") || url.contains(".m3u8") || url.contains(".mpd")) return 0L
+        return try {
+            val builder = Request.Builder()
+                .url(url)
+                .head()
+                .header("User-Agent", headers["User-Agent"] ?: USER_AGENT)
+            headers["Referer"]?.let { builder.header("Referer", it) }
+            httpClient.newCall(builder.build()).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+                } else 0L
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+    }
 
-              if (formatStreams != null) {
-                for (i in 0 until formatStreams.length()) {
-                  val item = formatStreams.getJSONObject(i)
-                  val sUrl = item.optString("url")
-                  val res = item.optString("resolution", "360p").replace("p", "").toIntOrNull() ?: 360
-                  val itag = item.optString("itag", "")
-                  if (sUrl.isNotBlank() && res >= 144) {
-                    if (bestStreamUrl.isBlank()) bestStreamUrl = sUrl
-                    val approxSize = ((res.toDouble() / 720.0) * 10.0 * (lengthSec / 60.0) * 1024 * 1024).toLong().coerceAtLeast(800_000L)
-                    videoQualities.add(
-                      YouTubeVideoQuality(
-                        qualityLabel = "${res}p ${if (res >= 720) "HD" else "SD"}",
-                        height = res,
-                        format = "MP4",
-                        approximateSizeBytes = approxSize,
-                        streamUrl = sUrl,
-                        formatId = itag
-                      )
-                    )
-                  }
+    private fun languageDisplayName(code: String): String {
+        val base = code.substringBefore('-').substringBefore('_')
+        val loc = Locale.forLanguageTag(base)
+        val name = loc.getDisplayLanguage(Locale.ENGLISH)
+        return if (name.isNotBlank() && !name.equals(base, ignoreCase = true)) {
+            "$name (${code})"
+        } else {
+            code.uppercase()
+        }
+    }
+
+    private fun parseSubtitlesFromJson(json: JSONObject): List<YouTubeSubtitle> {
+        val subs = mutableListOf<YouTubeSubtitle>()
+        val seenCodes = HashSet<String>()
+
+        fun collectMap(obj: JSONObject?, isAuto: Boolean) {
+            if (obj == null) return
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val langCode = keys.next()
+                if (langCode.equals("live_chat", ignoreCase = true)) continue
+                if (!seenCodes.add(langCode)) continue
+                val arr = obj.optJSONArray(langCode) ?: continue
+                var bestUrl = ""
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val ext = item.optString("ext", "")
+                    val url = item.optString("url", "")
+                    if (url.isNotBlank()) {
+                        if (ext == "srt" || ext == "vtt") {
+                            bestUrl = url
+                            break
+                        } else if (bestUrl.isEmpty()) {
+                            bestUrl = url
+                        }
+                    }
                 }
-              }
-
-              val audioQualities = mutableListOf<YouTubeAudioQuality>()
-              val adaptiveFormats = json.optJSONArray("adaptiveFormats")
-              if (adaptiveFormats != null) {
-                for (i in 0 until adaptiveFormats.length()) {
-                  val item = adaptiveFormats.getJSONObject(i)
-                  val type = item.optString("type")
-                  val sUrl = item.optString("url")
-                  val itag = item.optString("itag", "")
-                  if (type.contains("audio") && sUrl.isNotBlank()) {
-                    val bitrate = (item.optLong("bitrate", 128000L) / 1000L).toInt()
-                    val audioSize = ((bitrate * 1024L / 8L) * lengthSec).coerceAtLeast(500_000L)
-                    audioQualities.add(
-                      YouTubeAudioQuality(
-                        qualityLabel = "High-Speed Audio (${bitrate} kbps)",
-                        bitrateKbps = bitrate,
-                        format = "M4A",
-                        approximateSizeBytes = audioSize,
-                        streamUrl = sUrl,
-                        formatId = itag
-                      )
+                if (bestUrl.isNotBlank()) {
+                    val baseLabel = languageDisplayName(langCode)
+                    val label = if (isAuto) "$baseLabel • Auto CC" else "$baseLabel • CC"
+                    subs.add(
+                        YouTubeSubtitle(
+                            language = label,
+                            languageCode = langCode,
+                            subtitleUrl = bestUrl,
+                            isAutoGenerated = isAuto
+                        )
                     )
-                  }
                 }
-              }
+            }
+        }
 
-              val distinctVid = videoQualities.distinctBy { it.height }.sortedByDescending { it.height }
-              val distinctAud = audioQualities.distinctBy { it.bitrateKbps }.sortedByDescending { it.bitrateKbps }
+        // Manual captions first, then auto-generated captions
+        collectMap(json.optJSONObject("subtitles"), isAuto = false)
+        collectMap(json.optJSONObject("automatic_captions"), isAuto = true)
 
-              if (distinctVid.isNotEmpty()) {
-                val directStream = bestStreamUrl.ifBlank { distinctVid.first().streamUrl }
-                val invItem = YouTubeVideoItem(
-                  id = "inv_${System.currentTimeMillis()}",
-                  title = title,
-                  author = author,
-                  durationMs = durationMs,
-                  viewsCount = "Direct Stream",
-                  thumbnailUrl = defaultThumbnail,
-                  streamUrl = directStream,
-                  videoQualities = distinctVid,
-                  audioQualities = distinctAud,
-                  subtitles = emptyList(),
-                  sourceUrl = cleanUrl
+        val priority = listOf("en", "en-US", "en-GB", "hi", "es", "fr", "de", "ja", "ko", "pt", "ar")
+        return subs.sortedWith(
+            compareBy<YouTubeSubtitle> { it.isAutoGenerated }
+                .thenBy { sub ->
+                    val idx = priority.indexOfFirst { sub.languageCode.equals(it, ignoreCase = true) || sub.languageCode.startsWith("$it-") }
+                    if (idx == -1) 999 else idx
+                }
+                .thenBy { it.language }
+        ).take(15)
+    }
+
+    private fun runYtDlpJsonDump(cleanUrl: String, extraExtractorArgs: String? = null): JSONObject {
+        val request = YoutubeDLRequest(cleanUrl).apply {
+            addOption("--dump-single-json")
+            addOption("--no-mtime")
+            addOption("--no-playlist")
+            addOption("--socket-timeout", "20")
+            addOption("--user-agent", USER_AGENT)
+            addOption("--no-check-certificates")
+            addOption("--no-warnings")
+            addOption("--geo-bypass")
+            if (!extraExtractorArgs.isNullOrBlank()) {
+                addOption("--extractor-args", extraExtractorArgs)
+            }
+        }
+        val response = YoutubeDL.getInstance().execute(request, null, null)
+        val rawOut = response.out.trim()
+        val jsonLine = rawOut.lineSequence().lastOrNull { it.trimStart().startsWith("{") } ?: rawOut
+        return JSONObject(jsonLine)
+    }
+
+    suspend fun extractMediaInfo(context: Context, rawUrl: String): YouTubeVideoItem = withContext(Dispatchers.IO) {
+        val cleanUrl = sanitizeUrl(rawUrl)
+        val cached = extractionCache[cleanUrl] ?: extractionCache[rawUrl]
+        if (cached != null) return@withContext cached
+
+        val ytId = when {
+            cleanUrl.contains("v=") -> cleanUrl.substringAfter("v=").substringBefore("&")
+            cleanUrl.contains("youtu.be/") -> cleanUrl.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
+            cleanUrl.contains("shorts/") -> cleanUrl.substringAfter("shorts/").substringBefore("?").substringBefore("&")
+            else -> null
+        }
+        val defaultThumbnail = if (ytId != null) "https://img.youtube.com/vi/$ytId/hqdefault.jpg" else ""
+
+        var lastException: Throwable? = null
+        ensureInitialized(context)
+
+        // 1. Primary extraction via yt-dlp --dump-single-json
+        try {
+            val json = try {
+                runYtDlpJsonDump(cleanUrl)
+            } catch (firstErr: Throwable) {
+                if (ytId != null) {
+                    runYtDlpJsonDump(cleanUrl, "youtube:player_client=android,ios,web")
+                } else {
+                    throw firstErr
+                }
+            }
+
+            val durationSecDouble = json.optDouble("duration", 0.0).takeIf { !it.isNaN() && it > 0 } ?: 0.0
+            val durationMs = (durationSecDouble * 1000.0).toLong()
+            val durationSec = durationSecDouble.toLong().coerceAtLeast(1L)
+            val title = json.optString("title", "").takeIf { it.isNotBlank() }
+                ?: if (ytId != null) "YouTube Video ($ytId)" else "Online Media Video"
+            val uploader = json.optString("uploader", "").ifBlank {
+                json.optString("channel", "").ifBlank {
+                    json.optString("extractor_key", "Online Media")
+                }
+            }
+            val thumbnail = json.optString("thumbnail", "").takeIf { it.isNotBlank() } ?: defaultThumbnail
+
+            val formatsArr = json.optJSONArray("formats")
+            data class RawFmt(
+                val formatId: String,
+                val url: String,
+                val height: Int,
+                val ext: String,
+                val vcodec: String,
+                val acodec: String,
+                val tbr: Double,
+                val abr: Double,
+                val fileSizeExact: Long,
+                val fileSizeApprox: Long,
+                val protocol: String,
+                val hasVideo: Boolean,
+                val hasAudio: Boolean,
+                val headers: Map<String, String>
+            )
+
+            val rawFormats = mutableListOf<RawFmt>()
+            if (formatsArr != null) {
+                for (i in 0 until formatsArr.length()) {
+                    val f = formatsArr.optJSONObject(i) ?: continue
+                    val fUrl = f.optString("url", "")
+                    if (fUrl.isBlank()) continue
+                    val ext = f.optString("ext", "mp4").lowercase()
+                    val formatNote = f.optString("format_note", "")
+                    val isStoryboard = ext == "mhtml" ||
+                        formatNote.contains("storyboard", true) ||
+                        fUrl.contains("storyboard")
+                    if (isStoryboard) continue
+
+                    val vcodec = f.optString("vcodec", "none")
+                    val acodec = f.optString("acodec", "none")
+                    val height = f.optInt("height", 0)
+                    val protocol = f.optString("protocol", "")
+                    val hasVideo = vcodec.isNotBlank() && vcodec != "none" && height >= 144
+                    val hasAudio = (acodec.isNotBlank() && acodec != "none") ||
+                        (!hasVideo && (ext == "m4a" || ext == "mp3" || ext == "opus" || ext == "webm" || ext == "aac"))
+
+                    val hdrs = mutableMapOf<String, String>()
+                    f.optJSONObject("http_headers")?.let { hObj ->
+                        val hKeys = hObj.keys()
+                        while (hKeys.hasNext()) {
+                            val k = hKeys.next()
+                            hdrs[k] = hObj.optString(k)
+                        }
+                    }
+
+                    rawFormats.add(
+                        RawFmt(
+                            formatId = f.optString("format_id", ""),
+                            url = fUrl,
+                            height = height,
+                            ext = ext,
+                            vcodec = vcodec,
+                            acodec = acodec,
+                            tbr = f.optDouble("tbr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                            abr = f.optDouble("abr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                            fileSizeExact = f.optLong("filesize", 0L).coerceAtLeast(0L),
+                            fileSizeApprox = f.optLong("filesize_approx", 0L).coerceAtLeast(0L),
+                            protocol = protocol,
+                            hasVideo = hasVideo,
+                            hasAudio = hasAudio,
+                            headers = hdrs
+                        )
+                    )
+                }
+            }
+
+            // Build Audio Qualities
+            val audioCandidates = rawFormats.filter { !it.hasVideo && it.hasAudio }
+            val audioQualities = audioCandidates.map { af ->
+                val rawAbr = if (af.abr > 0) af.abr.toInt() else if (af.tbr > 0) af.tbr.toInt() else 128
+                val formatName = when {
+                    af.ext.contains("m4a") || af.acodec.contains("mp4a") -> "M4A"
+                    af.ext.contains("opus") || af.acodec.contains("opus") -> "OPUS"
+                    af.ext.contains("mp3") -> "MP3"
+                    else -> af.ext.uppercase()
+                }
+                var exact = false
+                var size = af.fileSizeExact
+                if (size > 0L) {
+                    exact = true
+                } else if (af.fileSizeApprox > 0L) {
+                    size = af.fileSizeApprox
+                } else {
+                    val headLen = fetchContentLength(af.url, af.headers)
+                    if (headLen > 0L) {
+                        size = headLen
+                        exact = true
+                    } else if (durationSec > 0L) {
+                        size = (rawAbr.toLong() * 1000L / 8L) * durationSec
+                    }
+                }
+                YouTubeAudioQuality(
+                    qualityLabel = "$rawAbr kbps $formatName",
+                    bitrateKbps = rawAbr,
+                    format = formatName,
+                    approximateSizeBytes = size,
+                    streamUrl = af.url,
+                    formatId = af.formatId,
+                    isExactSize = exact,
+                    acodec = af.acodec
                 )
-                extractionCache[cleanUrl] = invItem
-                extractionCache[rawUrl] = invItem
-                return@withContext invItem
-              }
+            }.sortedWith(
+                compareByDescending<YouTubeAudioQuality> { it.isExactSize }
+                    .thenByDescending { it.format == "M4A" }
+                    .thenByDescending { it.bitrateKbps }
+            ).distinctBy { "${it.bitrateKbps}_${it.format}" }
+                .sortedByDescending { it.bitrateKbps }
+
+            val bestAudioForMerge = audioQualities.firstOrNull { it.format == "M4A" } ?: audioQualities.firstOrNull()
+            val bestAudioSizeBytes = bestAudioForMerge?.approximateSizeBytes ?: 0L
+
+            // Build Video Qualities (pick best format per resolution, preferring MP4/H264 & exact sizes)
+            val videoCandidates = rawFormats.filter { it.hasVideo }
+            val groupedByHeight = videoCandidates.groupBy { it.height }
+            val videoQualities = groupedByHeight.entries
+                .sortedByDescending { it.key }
+                .mapNotNull { (height, candidates) ->
+                    val best = candidates.maxWithOrNull(
+                        compareBy<RawFmt>(
+                            { it.ext == "mp4" },
+                            { it.fileSizeExact > 0L },
+                            { it.fileSizeApprox > 0L },
+                            { it.vcodec.startsWith("avc1") },
+                            { it.hasAudio },
+                            { it.tbr }
+                        )
+                    ) ?: return@mapNotNull null
+
+                    var exact = false
+                    var videoOnlyOrCombinedSize = best.fileSizeExact
+                    if (videoOnlyOrCombinedSize > 0L) {
+                        exact = true
+                    } else if (best.fileSizeApprox > 0L) {
+                        videoOnlyOrCombinedSize = best.fileSizeApprox
+                    } else {
+                        val headLen = fetchContentLength(best.url, best.headers)
+                        if (headLen > 0L) {
+                            videoOnlyOrCombinedSize = headLen
+                            exact = true
+                        } else if (best.tbr > 0.0 && durationSec > 0L) {
+                            videoOnlyOrCombinedSize = ((best.tbr * 1000.0 / 8.0) * durationSec).toLong()
+                        } else if (durationSec > 0L) {
+                            val fallbackKbps = when {
+                                height >= 2160 -> 16000.0
+                                height >= 1440 -> 8500.0
+                                height >= 1080 -> 3800.0
+                                height >= 720 -> 2000.0
+                                height >= 480 -> 1000.0
+                                height >= 360 -> 600.0
+                                else -> 320.0
+                            }
+                            videoOnlyOrCombinedSize = ((fallbackKbps * 1000.0 / 8.0) * durationSec).toLong()
+                        }
+                    }
+
+                    // For adaptive video-only streams, include the merged audio track size so user sees true MP4 size
+                    val totalSize = if (!best.hasAudio && videoOnlyOrCombinedSize > 0L && bestAudioSizeBytes > 0L) {
+                        videoOnlyOrCombinedSize + bestAudioSizeBytes
+                    } else {
+                        videoOnlyOrCombinedSize
+                    }
+
+                    val tierTag = when {
+                        height >= 2160 -> "4K UHD"
+                        height >= 1440 -> "2K QHD"
+                        height >= 1080 -> "Full HD"
+                        height >= 720 -> "HD"
+                        else -> "SD"
+                    }
+                    val containerTag = if (best.hasAudio) best.ext.uppercase() else "MP4"
+                    YouTubeVideoQuality(
+                        qualityLabel = "${height}p $tierTag",
+                        height = height,
+                        format = containerTag,
+                        approximateSizeBytes = totalSize,
+                        streamUrl = best.url,
+                        formatId = best.formatId,
+                        hasAudio = best.hasAudio,
+                        isExactSize = exact && (best.hasAudio || bestAudioForMerge?.isExactSize == true),
+                        vcodec = best.vcodec
+                    )
+                }
+
+            val progressiveStream = videoCandidates.firstOrNull { it.hasAudio }?.url
+            val directStream = progressiveStream ?: videoQualities.firstOrNull()?.streamUrl ?: json.optString("url", cleanUrl)
+
+            val finalAudioQualities = if (audioQualities.isNotEmpty()) {
+                audioQualities
+            } else {
+                val m4aSize = if (durationSec > 0L) (160L * 1000L / 8L) * durationSec else 0L
+                val mp3Size = if (durationSec > 0L) (192L * 1000L / 8L) * durationSec else 0L
+                listOf(
+                    YouTubeAudioQuality(
+                        qualityLabel = "Original Audio (M4A)",
+                        bitrateKbps = 160,
+                        format = "M4A",
+                        approximateSizeBytes = m4aSize,
+                        streamUrl = directStream,
+                        formatId = "",
+                        isExactSize = false
+                    ),
+                    YouTubeAudioQuality(
+                        qualityLabel = "High Quality Audio (MP3)",
+                        bitrateKbps = 192,
+                        format = "MP3",
+                        approximateSizeBytes = mp3Size,
+                        streamUrl = directStream,
+                        formatId = "",
+                        isExactSize = false
+                    )
+                )
             }
-          } catch (e: Exception) {
-            Log.w(TAG, "Invidious instance note: ${e.message}")
-          }
+
+            val extractedSubtitles = parseSubtitlesFromJson(json)
+
+            if (videoQualities.isNotEmpty() || directStream.startsWith("http")) {
+                val resultItem = YouTubeVideoItem(
+                    id = "ytdlp_${System.currentTimeMillis()}",
+                    title = title,
+                    author = uploader,
+                    durationMs = durationMs,
+                    viewsCount = json.optString("extractor_key", "Direct Stream"),
+                    thumbnailUrl = thumbnail,
+                    streamUrl = directStream,
+                    videoQualities = videoQualities,
+                    audioQualities = finalAudioQualities,
+                    subtitles = extractedSubtitles,
+                    sourceUrl = cleanUrl
+                )
+                extractionCache[cleanUrl] = resultItem
+                extractionCache[rawUrl] = resultItem
+                return@withContext resultItem
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "yt-dlp extraction error: ${e.message}", e)
+            lastException = e
         }
-      } catch (e: Throwable) {
-        Log.w(TAG, "Invidious fallback note: ${e.message}")
-      }
+
+        // 2. Direct media URL fallback (.mp4, .m3u8, .webm, .mp3, .m4a)
+        val isDirectFile = cleanUrl.endsWith(".mp4", true) || cleanUrl.endsWith(".m3u8", true) ||
+            cleanUrl.endsWith(".webm", true) || cleanUrl.endsWith(".mp3", true) ||
+            cleanUrl.endsWith(".m4a", true) || cleanUrl.contains(".mp4?") ||
+            cleanUrl.contains(".m3u8?")
+        if (isDirectFile) {
+            val fallbackTitle = cleanUrl.substringAfterLast('/').substringBefore('?')
+                .takeIf { it.isNotBlank() } ?: "Direct Media Stream"
+            val isAudioFile = cleanUrl.endsWith(".mp3", true) || cleanUrl.endsWith(".m4a", true)
+            val exactBytes = fetchContentLength(cleanUrl)
+            val fallbackItem = YouTubeVideoItem(
+                id = "stream_${System.currentTimeMillis()}",
+                title = fallbackTitle,
+                author = "Direct Link",
+                durationMs = 0L,
+                viewsCount = "Direct Stream",
+                thumbnailUrl = defaultThumbnail,
+                streamUrl = cleanUrl,
+                videoQualities = if (!isAudioFile) listOf(
+                    YouTubeVideoQuality(
+                        qualityLabel = "Original Direct Stream",
+                        height = 720,
+                        format = "MP4",
+                        approximateSizeBytes = exactBytes,
+                        streamUrl = cleanUrl,
+                        hasAudio = true,
+                        isExactSize = exactBytes > 0L
+                    )
+                ) else emptyList(),
+                audioQualities = if (isAudioFile) listOf(
+                    YouTubeAudioQuality(
+                        qualityLabel = "Original Audio Stream",
+                        bitrateKbps = 192,
+                        format = if (cleanUrl.endsWith(".mp3", true)) "MP3" else "M4A",
+                        approximateSizeBytes = exactBytes,
+                        streamUrl = cleanUrl,
+                        isExactSize = exactBytes > 0L
+                    )
+                ) else emptyList(),
+                subtitles = emptyList(),
+                sourceUrl = cleanUrl
+            )
+            extractionCache[cleanUrl] = fallbackItem
+            extractionCache[rawUrl] = fallbackItem
+            return@withContext fallbackItem
+        }
+
+        val errMsg = lastException?.localizedMessage ?: lastException?.message
+            ?: "Could not extract stream. Please check link or tap OTA Update."
+        throw IllegalStateException(errMsg)
     }
 
-    // 3. Fallback for direct media links (mp4, m3u8, webm, mp3, m4a, etc.)
-    val isDirectFile = cleanUrl.endsWith(".mp4", true) || cleanUrl.endsWith(".m3u8", true) ||
-                       cleanUrl.endsWith(".webm", true) || cleanUrl.endsWith(".mp3", true) ||
-                       cleanUrl.endsWith(".m4a", true) || cleanUrl.contains(".mp4?") ||
-                       cleanUrl.contains(".m3u8?")
-    if (isDirectFile) {
-      val fallbackTitle = cleanUrl.substringAfterLast('/').substringBefore('?').takeIf { it.isNotBlank() } ?: "Direct Media Stream"
-      val isAudioFile = cleanUrl.endsWith(".mp3", true) || cleanUrl.endsWith(".m4a", true)
-      val fallbackItem = YouTubeVideoItem(
-        id = "stream_${System.currentTimeMillis()}",
-        title = fallbackTitle,
-        author = "Direct Link",
-        durationMs = 0L,
-        viewsCount = "Direct Stream",
-        thumbnailUrl = defaultThumbnail,
-        streamUrl = cleanUrl,
-        videoQualities = if (!isAudioFile) listOf(
-          YouTubeVideoQuality(
-            qualityLabel = "Direct Video Stream",
-            height = 720,
-            format = "MP4",
-            approximateSizeBytes = 0L,
-            streamUrl = cleanUrl
-          )
-        ) else emptyList(),
-        audioQualities = if (isAudioFile) listOf(
-          YouTubeAudioQuality(
-            qualityLabel = "Direct Audio Stream",
-            bitrateKbps = 160,
-            format = "Audio",
-            approximateSizeBytes = 0L,
-            streamUrl = cleanUrl
-          )
-        ) else emptyList(),
-        subtitles = emptyList(),
-        sourceUrl = cleanUrl
-      )
-      extractionCache[cleanUrl] = fallbackItem
-      extractionCache[rawUrl] = fallbackItem
-      return@withContext fallbackItem
+    /**
+     * Updates yt-dlp binary OTA with automatic initialization and reliable fallback.
+     */
+    suspend fun updateEngine(context: Context): String = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        ensureInitialized(appCtx)
+
+        return@withContext try {
+            val status = YoutubeDL.getInstance().updateYoutubeDL(appCtx, YoutubeDL.UpdateChannel.STABLE)
+            val ver = getInstalledVersion(appCtx)
+            when (status) {
+                YoutubeDL.UpdateStatus.DONE -> "yt-dlp updated to $ver successfully!"
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp is up to date ($ver)"
+                else -> "yt-dlp status: $status ($ver)"
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Primary OTA error, attempting resilient fallback: ${e.message}")
+            try {
+                val fallbackVer = manualGitHubOtaUpdate(appCtx)
+                "yt-dlp updated to $fallbackVer successfully!"
+            } catch (fallbackErr: Throwable) {
+                Log.w(TAG, "OTA update failed: ${fallbackErr.message}")
+                "OTA update error: ${fallbackErr.localizedMessage ?: fallbackErr.message ?: "Network error"}"
+            }
+        }
     }
 
-    // If all extraction methods failed, throw clear actionable exception
-    val errMsg = lastException?.localizedMessage ?: lastException?.message ?: "Could not extract stream. Please check link or update yt-dlp via OTA Update."
-    throw IllegalStateException(errMsg)
-  }
+    private fun manualGitHubOtaUpdate(appCtx: Context): String {
+        val apiReq = Request.Builder()
+            .url("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+            .header("User-Agent", "XPlayer-Android")
+            .build()
+        val apiJson = httpClient.newCall(apiReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("GitHub API HTTP ${resp.code}")
+            JSONObject(resp.body?.string() ?: throw IllegalStateException("Empty API response"))
+        }
 
-  /**
-   * Updates native yt-dlp binaries over the air (OTA).
-   */
-  suspend fun updateEngine(context: Context): String = withContext(Dispatchers.IO) {
-    try {
-      val status = YoutubeDL.getInstance().updateYoutubeDL(context.applicationContext, YoutubeDL.UpdateChannel.STABLE)
-      when (status) {
-        YoutubeDL.UpdateStatus.DONE -> "yt-dlp Core updated to latest release successfully!"
-        YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp Core is already up to date"
-        else -> "yt-dlp Core update status: $status"
-      }
-    } catch (e: Throwable) {
-      Log.w(TAG, "OTA update error: ${e.message}")
-      "OTA update error: ${e.localizedMessage ?: e.message ?: "Failed to connect to update server"}"
+        val tagName = apiJson.optString("tag_name", "")
+        val assets = apiJson.optJSONArray("assets") ?: throw IllegalStateException("No release assets")
+        var downloadUrl = ""
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            if (asset.optString("name") == "yt-dlp") {
+                downloadUrl = asset.optString("browser_download_url")
+                break
+            }
+        }
+        if (downloadUrl.isBlank()) throw IllegalStateException("yt-dlp binary asset not found")
+
+        val ytdlpDir = File(File(appCtx.noBackupFilesDir, "youtubedl-android"), "yt-dlp")
+        if (!ytdlpDir.exists()) ytdlpDir.mkdirs()
+        val targetBin = File(ytdlpDir, "yt-dlp")
+        val tempFile = File.createTempFile("ytdlp_ota_", ".bin", appCtx.cacheDir)
+
+        try {
+            val binReq = Request.Builder()
+                .url(downloadUrl)
+                .header("User-Agent", "XPlayer-Android")
+                .build()
+            httpClient.newCall(binReq).execute().use { resp ->
+                if (!resp.isSuccessful || resp.body == null) {
+                    throw IllegalStateException("Download HTTP ${resp.code}")
+                }
+                resp.body!!.byteStream().use { input ->
+                    tempFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+            if (tempFile.length() < 100_000L) throw IllegalStateException("Downloaded binary incomplete")
+            tempFile.copyTo(targetBin, overwrite = true)
+            targetBin.setExecutable(true, false)
+
+            // Sync version marker used by youtubedl-android
+            appCtx.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
+                .edit()
+                .putString("dlpVersion", tagName)
+                .putString("dlpVersionName", apiJson.optString("name", tagName))
+                .apply()
+
+            return tagName.ifBlank { "latest" }
+        } finally {
+            tempFile.delete()
+        }
     }
-  }
 }

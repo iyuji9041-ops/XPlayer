@@ -5,7 +5,12 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.PowerManager
+import com.Shyam.xplayer.audio.AudioPlaybackService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import kotlin.random.Random
 
 data class MusicTrack(
     val id: Long,
@@ -17,6 +22,12 @@ data class MusicTrack(
     val uri: Uri
 )
 
+enum class RepeatMode {
+    OFF,
+    ALL,
+    ONE
+}
+
 object MusicPlayerManager {
 
     private var mediaPlayer: MediaPlayer? = null
@@ -24,6 +35,31 @@ object MusicPlayerManager {
     var currentIndex = -1
     var isPlaying = false
         private set
+
+    var playbackSpeed: Float = 1.0f
+        private set
+    var shuffleEnabled: Boolean = false
+        private set
+    var repeatMode: RepeatMode = RepeatMode.OFF
+        private set
+
+    private val _currentTrackFlow = MutableStateFlow<MusicTrack?>(null)
+    val currentTrackFlow: StateFlow<MusicTrack?> = _currentTrackFlow.asStateFlow()
+
+    private val _isPlayingFlow = MutableStateFlow(false)
+    val isPlayingFlow: StateFlow<Boolean> = _isPlayingFlow.asStateFlow()
+
+    private val _playbackSpeedFlow = MutableStateFlow(1.0f)
+    val playbackSpeedFlow: StateFlow<Float> = _playbackSpeedFlow.asStateFlow()
+
+    private val _shuffleFlow = MutableStateFlow(false)
+    val shuffleFlow: StateFlow<Boolean> = _shuffleFlow.asStateFlow()
+
+    private val _repeatModeFlow = MutableStateFlow(RepeatMode.OFF)
+    val repeatModeFlow: StateFlow<RepeatMode> = _repeatModeFlow.asStateFlow()
+
+    private val _playlistFlow = MutableStateFlow<List<MusicTrack>>(emptyList())
+    val playlistFlow: StateFlow<List<MusicTrack>> = _playlistFlow.asStateFlow()
 
     var onTrackChanged: ((MusicTrack?) -> Unit)? = null
     var onPlaybackStateChanged: ((Boolean) -> Unit)? = null
@@ -35,19 +71,21 @@ object MusicPlayerManager {
     fun playTrack(context: Context, tracks: List<MusicTrack>, index: Int) {
         playlist.clear()
         playlist.addAll(tracks)
-        currentIndex = index.coerceIn(0, playlist.size - 1)
+        _playlistFlow.value = playlist.toList()
+        currentIndex = index.coerceIn(0, (playlist.size - 1).coerceAtLeast(0))
         playCurrent(context)
     }
 
     private fun playCurrent(context: Context) {
         val track = getCurrentTrack() ?: return
+        val appCtx = context.applicationContext
         try {
             mediaPlayer?.stop()
             mediaPlayer?.release()
             mediaPlayer = null
 
             mediaPlayer = MediaPlayer().apply {
-                setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                setWakeMode(appCtx, PowerManager.PARTIAL_WAKE_LOCK)
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -57,78 +95,155 @@ object MusicPlayerManager {
                 if (track.path.isNotEmpty() && File(track.path).exists()) {
                     setDataSource(track.path)
                 } else {
-                    setDataSource(context, track.uri)
+                    setDataSource(appCtx, track.uri)
                 }
                 prepare()
+                if (playbackSpeed != 1.0f) {
+                    runCatching {
+                        playbackParams = playbackParams.setSpeed(playbackSpeed)
+                    }
+                }
                 start()
             }
 
             isPlaying = true
+            _currentTrackFlow.value = track
+            _isPlayingFlow.value = true
             onTrackChanged?.invoke(track)
             onPlaybackStateChanged?.invoke(true)
 
+            AudioPlaybackService.startMusicService(appCtx)
+
             mediaPlayer?.setOnCompletionListener {
-                playNext(context)
+                when (repeatMode) {
+                    RepeatMode.ONE -> playCurrent(appCtx)
+                    RepeatMode.ALL -> playNext(appCtx)
+                    RepeatMode.OFF -> {
+                        if (shuffleEnabled || currentIndex < playlist.size - 1) {
+                            playNext(appCtx)
+                        } else {
+                            isPlaying = false
+                            _isPlayingFlow.value = false
+                            onPlaybackStateChanged?.invoke(false)
+                            AudioPlaybackService.notifyStateChanged(appCtx)
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
             e.printStackTrace()
             isPlaying = false
+            _isPlayingFlow.value = false
             onPlaybackStateChanged?.invoke(false)
         }
     }
 
     fun togglePlayPause(context: Context) {
+        val appCtx = context.applicationContext
         mediaPlayer?.let { player ->
             if (player.isPlaying) {
                 player.pause()
                 isPlaying = false
+                _isPlayingFlow.value = false
                 onPlaybackStateChanged?.invoke(false)
             } else {
                 player.start()
                 isPlaying = true
+                _isPlayingFlow.value = true
                 onPlaybackStateChanged?.invoke(true)
             }
+            AudioPlaybackService.notifyStateChanged(appCtx)
         } ?: run {
             if (currentIndex in playlist.indices) {
-                playCurrent(context)
+                playCurrent(appCtx)
             }
         }
     }
 
     fun playNext(context: Context) {
         if (playlist.isEmpty()) return
-        currentIndex = (currentIndex + 1) % playlist.size
+        currentIndex = if (shuffleEnabled && playlist.size > 1) {
+            var next = Random.nextInt(playlist.size)
+            while (next == currentIndex) {
+                next = Random.nextInt(playlist.size)
+            }
+            next
+        } else {
+            (currentIndex + 1) % playlist.size
+        }
         playCurrent(context)
     }
 
     fun playPrevious(context: Context) {
         if (playlist.isEmpty()) return
+        if (getCurrentPosition() > 3000) {
+            seekTo(0)
+            return
+        }
         currentIndex = if (currentIndex - 1 < 0) playlist.size - 1 else currentIndex - 1
         playCurrent(context)
     }
 
+    fun skipBy(context: Context, deltaMs: Int) {
+        val dur = getDuration().coerceAtLeast(0)
+        val target = (getCurrentPosition() + deltaMs).coerceIn(0, dur)
+        seekTo(target)
+        AudioPlaybackService.notifyStateChanged(context.applicationContext)
+    }
+
+    fun setSpeed(context: Context, speed: Float) {
+        playbackSpeed = speed.coerceIn(0.5f, 2.5f)
+        _playbackSpeedFlow.value = playbackSpeed
+        mediaPlayer?.let { player ->
+            runCatching {
+                val wasPlaying = player.isPlaying
+                player.playbackParams = player.playbackParams.setSpeed(playbackSpeed)
+                if (!wasPlaying && player.isPlaying) {
+                    player.pause()
+                }
+            }
+        }
+        AudioPlaybackService.notifyStateChanged(context.applicationContext)
+    }
+
+    fun toggleShuffle() {
+        shuffleEnabled = !shuffleEnabled
+        _shuffleFlow.value = shuffleEnabled
+    }
+
+    fun cycleRepeatMode() {
+        repeatMode = when (repeatMode) {
+            RepeatMode.OFF -> RepeatMode.ALL
+            RepeatMode.ALL -> RepeatMode.ONE
+            RepeatMode.ONE -> RepeatMode.OFF
+        }
+        _repeatModeFlow.value = repeatMode
+    }
+
     fun seekTo(positionMs: Int) {
-        mediaPlayer?.seekTo(positionMs)
+        runCatching { mediaPlayer?.seekTo(positionMs) }
     }
 
     fun getDuration(): Int {
-        return mediaPlayer?.duration ?: 0
+        return runCatching { mediaPlayer?.duration ?: 0 }.getOrDefault(0)
     }
 
     fun getCurrentPosition(): Int {
-        return mediaPlayer?.currentPosition ?: 0
+        return runCatching { mediaPlayer?.currentPosition ?: 0 }.getOrDefault(0)
     }
 
-    fun stop() {
+    fun stop(context: Context? = null) {
         try {
             mediaPlayer?.stop()
             mediaPlayer?.release()
-        } catch (e: Exception) {
-            // Ignore
+        } catch (_: Exception) {
         }
         mediaPlayer = null
         isPlaying = false
+        _isPlayingFlow.value = false
+        _currentTrackFlow.value = null
         onPlaybackStateChanged?.invoke(false)
         onTrackChanged?.invoke(null)
+        context?.let { AudioPlaybackService.stopService(it.applicationContext) }
     }
 }

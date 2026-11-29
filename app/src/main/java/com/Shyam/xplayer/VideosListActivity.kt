@@ -1,12 +1,10 @@
 package com.Shyam.xplayer
 
-import android.app.Activity
-import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.net.Uri
-import android.os.Build
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.MediaStore
 import android.text.Editable
@@ -24,6 +22,7 @@ import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -31,6 +30,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.Shyam.xplayer.util.DeleteTarget
+import com.Shyam.xplayer.util.MediaDeleteHelper
+import com.Shyam.xplayer.util.PlaybackProgressStore
+import com.Shyam.xplayer.util.ThemeManager
+import com.Shyam.xplayer.util.XPlayerPalette
 import com.Shyam.xplayer.vault.VaultActivity
 import com.Shyam.xplayer.vault.VaultSecurityManager
 import com.bumptech.glide.Glide
@@ -58,16 +62,41 @@ class VideosListActivity : AppCompatActivity() {
     private lateinit var rvVideos: RecyclerView
     private lateinit var videoAdapter: VideoAdapter
     private lateinit var tvVideoCount: TextView
+    private lateinit var tvFolderTitle: TextView
     private lateinit var layoutSelectionBar: LinearLayout
     private lateinit var tvSelectionCount: TextView
     private lateinit var topHeaderVideos: LinearLayout
     private lateinit var layoutSearchBar: LinearLayout
     private lateinit var etSearchQuery: EditText
     private lateinit var tvEmptySearch: TextView
+    private lateinit var rootLayout: View
 
     private var isSelectionMode = false
     private var folderId: String? = null
     private var folderName: String = "Videos"
+
+    private var pendingDeleteVideos: List<VideoFile> = emptyList()
+    private var currentPalette: XPlayerPalette? = null
+
+    private val deleteConfirmLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val pending = pendingDeleteVideos
+        pendingDeleteVideos = emptyList()
+        if (MediaDeleteHelper.isResultApproved(result.resultCode)) {
+            for (v in pending) {
+                PlaybackProgressStore.clearProgress(this, v.path)
+                allVideosList.remove(v)
+                filteredVideosList.remove(v)
+            }
+            if (isSelectionMode) exitSelectionMode()
+            videoAdapter.notifyDataSetChanged()
+            tvVideoCount.text = "${allVideosList.size} videos"
+            Toast.makeText(this, "Deleted ${pending.size} video(s)", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Delete cancelled", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,7 +106,7 @@ class VideosListActivity : AppCompatActivity() {
         folderId = intent.getStringExtra("folder_id")
         folderName = intent.getStringExtra("folder_name") ?: "Videos"
 
-        val tvFolderTitle = findViewById<TextView>(R.id.tvFolderTitle)
+        tvFolderTitle = findViewById(R.id.tvFolderTitle)
         tvVideoCount = findViewById(R.id.tvVideoCount)
         val btnBackVideos = findViewById<ImageButton>(R.id.btnBackVideos)
         topHeaderVideos = findViewById(R.id.top_header_videos)
@@ -87,7 +116,7 @@ class VideosListActivity : AppCompatActivity() {
         etSearchQuery = findViewById(R.id.etSearchQuery)
         tvEmptySearch = findViewById(R.id.tvEmptySearch)
         rvVideos = findViewById(R.id.rvVideos)
-        val rootLayout = findViewById<View>(R.id.videosListRoot)
+        rootLayout = findViewById(R.id.videosListRoot)
 
         tvFolderTitle.text = folderName
         btnBackVideos.setOnClickListener { finish() }
@@ -104,8 +133,10 @@ class VideosListActivity : AppCompatActivity() {
 
         rvVideos.layoutManager = LinearLayoutManager(this)
 
+        currentPalette = ThemeManager.getPalette(this)
         videoAdapter = VideoAdapter(
             videos = filteredVideosList,
+            paletteProvider = { currentPalette ?: ThemeManager.getPalette(this) },
             isSelectionMode = { isSelectionMode },
             onItemClick = { video ->
                 if (isSelectionMode) {
@@ -130,6 +161,7 @@ class VideosListActivity : AppCompatActivity() {
         )
         rvVideos.adapter = videoAdapter
 
+        applyThemePalette()
         setupSearch()
         setupSelectionActions()
 
@@ -140,7 +172,26 @@ class VideosListActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        videoAdapter.notifyDataSetChanged()
+        applyThemePalette()
+        if (folderId != null) {
+            loadVideos(folderId!!)
+        } else {
+            videoAdapter.notifyDataSetChanged()
+        }
+    }
+
+    private fun applyThemePalette() {
+        val palette = ThemeManager.getPalette(this)
+        currentPalette = palette
+        ThemeManager.applySystemBars(this)
+        rootLayout.setBackgroundColor(palette.backgroundInt)
+        tvFolderTitle.setTextColor(palette.textPrimaryInt)
+        tvVideoCount.setTextColor(palette.textSecondaryInt)
+        etSearchQuery.setTextColor(palette.textPrimaryInt)
+        etSearchQuery.setHintTextColor(palette.textSecondaryInt)
+        tvEmptySearch.setTextColor(palette.textSecondaryInt)
+        findViewById<ImageButton>(R.id.btnBackVideos).setColorFilter(palette.textPrimaryInt)
+        findViewById<ImageButton>(R.id.btnSearchVideo).setColorFilter(palette.textPrimaryInt)
     }
 
     private fun setupSearch() {
@@ -244,49 +295,42 @@ class VideosListActivity : AppCompatActivity() {
             .setTitle("Delete ${selectedItems.size} Videos?")
             .setMessage("These videos will be permanently deleted from your device storage.")
             .setPositiveButton("Delete") { _, _ ->
-                deleteSelectedVideos()
+                requestDeleteVideos(ArrayList(selectedItems))
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun deleteSelectedVideos() {
-        val toDelete = ArrayList(selectedItems)
-        var deletedCount = 0
+    private fun requestDeleteVideos(toDelete: List<VideoFile>) {
+        if (toDelete.isEmpty()) return
+        CoroutineScope(Dispatchers.IO).launch {
+            val targets = toDelete.map { DeleteTarget(mediaStoreId = it.id, filePath = it.path, isAudio = false) }
+            val outcome = MediaDeleteHelper.deleteTargets(this@VideosListActivity, targets)
 
-        for (video in toDelete) {
-            val deleted = deleteVideoFile(video)
-            if (deleted) {
-                deletedCount++
-                allVideosList.remove(video)
-                filteredVideosList.remove(video)
+            withContext(Dispatchers.Main) {
+                val deletedPathSet = outcome.deletedPaths.toHashSet()
+                if (deletedPathSet.isNotEmpty()) {
+                    allVideosList.removeAll { deletedPathSet.contains(it.path) }
+                    filteredVideosList.removeAll { deletedPathSet.contains(it.path) }
+                }
+
+                if (outcome.pendingIntentSender != null) {
+                    pendingDeleteVideos = toDelete.filter { !deletedPathSet.contains(it.path) }
+                    MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
+                } else if (outcome.deletedImmediately) {
+                    if (isSelectionMode) exitSelectionMode()
+                    tvVideoCount.text = "${allVideosList.size} videos"
+                    videoAdapter.notifyDataSetChanged()
+                    Toast.makeText(
+                        this@VideosListActivity,
+                        "Deleted ${deletedPathSet.size} video(s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    Toast.makeText(this@VideosListActivity, "Could not delete video(s)", Toast.LENGTH_SHORT).show()
+                }
             }
         }
-
-        exitSelectionMode()
-        tvVideoCount.text = "${allVideosList.size} videos"
-        videoAdapter.notifyDataSetChanged()
-        Toast.makeText(this, "Deleted $deletedCount videos", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun deleteVideoFile(video: VideoFile): Boolean {
-        var deleted = false
-        try {
-            val contentUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, video.id)
-            val rows = contentResolver.delete(contentUri, null, null)
-            if (rows > 0) deleted = true
-        } catch (e: Exception) {
-            // Fallback to direct file deletion
-        }
-        if (!deleted) {
-            try {
-                val f = File(video.path)
-                if (f.exists() && f.delete()) deleted = true
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-        return deleted
     }
 
     private fun showVideoPopupMenu(view: View, video: VideoFile) {
@@ -313,23 +357,13 @@ class VideosListActivity : AppCompatActivity() {
                     }
                     startActivity(intent)
                 }
-                3 -> {
-                    moveVideoToVault(video)
-                }
+                3 -> moveVideoToVault(video)
                 4 -> {
                     AlertDialog.Builder(this)
                         .setTitle("Delete Video?")
                         .setMessage("Are you sure you want to delete '${video.name}'?")
                         .setPositiveButton("Delete") { _, _ ->
-                            if (deleteVideoFile(video)) {
-                                allVideosList.remove(video)
-                                filteredVideosList.remove(video)
-                                videoAdapter.notifyDataSetChanged()
-                                tvVideoCount.text = "${allVideosList.size} videos"
-                                Toast.makeText(this, "Video deleted", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(this, "Could not delete video", Toast.LENGTH_SHORT).show()
-                            }
+                            requestDeleteVideos(listOf(video))
                         }
                         .setNegativeButton("Cancel", null)
                         .show()
@@ -360,12 +394,20 @@ class VideosListActivity : AppCompatActivity() {
             val destFile = File(vaultDir, "${video.name}.enc")
             try {
                 VaultSecurityManager.encryptFile(srcFile, destFile)
-                deleteVideoFile(video)
+                val outcome = MediaDeleteHelper.deleteTargets(
+                    this@VideosListActivity,
+                    listOf(DeleteTarget(mediaStoreId = video.id, filePath = video.path, isAudio = false))
+                )
                 withContext(Dispatchers.Main) {
-                    allVideosList.remove(video)
-                    filteredVideosList.remove(video)
-                    videoAdapter.notifyDataSetChanged()
-                    tvVideoCount.text = "${allVideosList.size} videos"
+                    if (outcome.pendingIntentSender != null) {
+                        pendingDeleteVideos = listOf(video)
+                        MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
+                    } else {
+                        allVideosList.remove(video)
+                        filteredVideosList.remove(video)
+                        videoAdapter.notifyDataSetChanged()
+                        tvVideoCount.text = "${allVideosList.size} videos"
+                    }
                     Toast.makeText(this@VideosListActivity, "Video secured inside Private Vault", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
@@ -390,31 +432,45 @@ class VideosListActivity : AppCompatActivity() {
         val selectionArgs = arrayOf(folderId)
         val uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
 
-        val cursor = contentResolver.query(uri, projection, selection, selectionArgs, MediaStore.Video.Media.DATE_ADDED + " DESC")
+        contentResolver.query(uri, projection, selection, selectionArgs, MediaStore.Video.Media.DATE_ADDED + " DESC")?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
+            val durationCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
 
-        cursor?.use {
-            val idCol = it.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-            val nameCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-            val dataCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
-            val durationCol = it.getColumnIndex(MediaStore.Video.Media.DURATION)
-
-            while (it.moveToNext()) {
-                val id = it.getLong(idCol)
-                val name = it.getString(nameCol) ?: "Video"
-                val path = it.getString(dataCol) ?: ""
-                val dur = if (durationCol != -1) it.getLong(durationCol) else 0L
-                allVideosList.add(VideoFile(id, name, path, dur))
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val name = cursor.getString(nameCol) ?: "Video"
+                val path = cursor.getString(dataCol) ?: ""
+                val dur = if (durationCol != -1) cursor.getLong(durationCol) else 0L
+                if (path.isNotEmpty() && File(path).exists()) {
+                    allVideosList.add(VideoFile(id, name, path, dur))
+                }
             }
         }
 
-        filteredVideosList.addAll(allVideosList)
-        tvVideoCount.text = "${allVideosList.size} videos"
+        // Keep most recent unfinished video visible & easy to spot
+        val lastPath = PlaybackProgressStore.getLastUnfinishedPath(this)
+        allVideosList.sortWith(
+            compareByDescending<VideoFile> { it.path == lastPath }
+                .thenByDescending { PlaybackProgressStore.getUnfinishedInfo(this, it.path, it.durationMs) != null }
+        )
+
+        val currentQuery = etSearchQuery.text?.toString()?.trim()?.lowercase().orEmpty()
+        if (currentQuery.isEmpty()) {
+            filteredVideosList.addAll(allVideosList)
+        } else {
+            filteredVideosList.addAll(allVideosList.filter { it.name.lowercase().contains(currentQuery) })
+        }
+
+        tvVideoCount.text = if (allVideosList.size == 1) "1 video" else "${allVideosList.size} videos"
         videoAdapter.notifyDataSetChanged()
     }
 }
 
 class VideoAdapter(
     private val videos: List<VideoFile>,
+    private val paletteProvider: () -> XPlayerPalette,
     private val isSelectionMode: () -> Boolean,
     private val onItemClick: (VideoFile) -> Unit,
     private val onItemLongClick: (VideoFile) -> Unit,
@@ -439,43 +495,65 @@ class VideoAdapter(
     }
 
     override fun onBindViewHolder(holder: VideoViewHolder, position: Int) {
+        val context = holder.itemView.context
+        val palette = paletteProvider()
         val video = videos[position]
         holder.tvVideoName.text = video.name
+        holder.tvVideoName.setTextColor(palette.textPrimaryInt)
 
         val selectionActive = isSelectionMode()
         holder.cbSelect.visibility = if (selectionActive) View.VISIBLE else View.GONE
         holder.cbSelect.isChecked = video.isSelected
         holder.btnOptions.visibility = if (selectionActive) View.GONE else View.VISIBLE
+        holder.btnOptions.setColorFilter(palette.textSecondaryInt)
 
         val fileExt = video.name.substringAfterLast('.', "").uppercase()
         holder.tvVideoFormat.text = fileExt
 
-        // Check watched progress
-        val prefs = holder.itemView.context.getSharedPreferences("VideoProgress", Context.MODE_PRIVATE)
-        val savedTime = prefs.getLong(video.path, 0L)
-        val savedTotal = prefs.getLong("${video.path}_total", video.durationMs)
-        val effectiveTotal = if (savedTotal > 0L) savedTotal else video.durationMs
-
-        if (savedTime > 5000L && effectiveTotal > 10000L && savedTime < effectiveTotal - 5000L) {
-            val progressPercent = ((savedTime.toFloat() / effectiveTotal.toFloat()) * 100).toInt().coerceIn(1, 99)
+        val unfinished = PlaybackProgressStore.getUnfinishedInfo(context, video.path, video.durationMs)
+        if (unfinished != null) {
+            val effectiveTotal = unfinished.durationMs.coerceAtLeast(video.durationMs)
+            val progressPercent = if (effectiveTotal > 0L) {
+                ((unfinished.positionMs.toFloat() / effectiveTotal.toFloat()) * 100).toInt().coerceIn(2, 99)
+            } else {
+                25
+            }
             holder.progressWatched.visibility = View.VISIBLE
             holder.progressWatched.progress = progressPercent
             holder.tvResumeBadge.visibility = View.VISIBLE
-            val min = (savedTime / 1000) / 60
-            val sec = (savedTime / 1000) % 60
-            holder.tvResumeBadge.text = String.format("Resume %02d:%02d", min, sec)
+            val timeStr = PlaybackProgressStore.formatDuration(unfinished.positionMs)
+            holder.tvResumeBadge.text = if (unfinished.isMostRecent) {
+                "Continue Watching • $timeStr"
+            } else {
+                "Unfinished • Resume $timeStr"
+            }
+            holder.tvResumeBadge.setTextColor(Color.WHITE)
+
+            // Highlight the entire unfinished video card clearly
+            val density = context.resources.displayMetrics.density
+            val cardBg = GradientDrawable().apply {
+                setColor(palette.cardHighlightInt)
+                cornerRadius = 14f * density
+                setStroke(
+                    ((if (unfinished.isMostRecent) 1.8f else 1.2f) * density).toInt(),
+                    palette.borderHighlightInt
+                )
+            }
+            holder.root.background = cardBg
         } else {
             holder.progressWatched.visibility = View.GONE
             holder.tvResumeBadge.visibility = View.GONE
+            val density = context.resources.displayMetrics.density
+            val cardBg = GradientDrawable().apply {
+                setColor(palette.cardInt)
+                cornerRadius = 14f * density
+                setStroke((1f * density).toInt(), Color.argb(30, 148, 163, 184))
+            }
+            holder.root.background = cardBg
         }
 
-        // Duration formatting
         if (video.durationMs > 0L) {
-            val totalSec = video.durationMs / 1000
-            val h = totalSec / 3600
-            val m = (totalSec % 3600) / 60
-            val s = totalSec % 60
-            holder.tvDuration.text = if (h > 0) String.format("%02d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+            holder.tvDuration.text = PlaybackProgressStore.formatDuration(video.durationMs)
             holder.tvDuration.visibility = View.VISIBLE
         } else {
             holder.tvDuration.visibility = View.GONE
@@ -493,23 +571,18 @@ class VideoAdapter(
                     val durStr = mmr.extractMetadata(FFmpegMediaMetadataRetriever.METADATA_KEY_DURATION)
                     val extracted = durStr?.toLongOrNull() ?: 0L
                     if (extracted > 0L) durMs = extracted
-                    bitmap = mmr.getFrameAtTime(2000000, FFmpegMediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    bitmap = mmr.getFrameAtTime(2_000_000, FFmpegMediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     mmr.release()
-                } catch (e: Exception) {
-                    // Ignore
+                } catch (_: Exception) {
                 }
                 withContext(Dispatchers.Main) {
                     video.durationMs = durMs
                     if (durMs > 0L) {
-                        val totalSec = durMs / 1000
-                        val h = totalSec / 3600
-                        val m = (totalSec % 3600) / 60
-                        val s = totalSec % 60
-                        holder.tvDuration.text = if (h > 0) String.format("%02d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+                        holder.tvDuration.text = PlaybackProgressStore.formatDuration(durMs)
                         holder.tvDuration.visibility = View.VISIBLE
                     }
                     if (bitmap != null) {
-                        Glide.with(holder.itemView.context.applicationContext)
+                        Glide.with(context.applicationContext)
                             .load(bitmap)
                             .override(320, 180)
                             .into(holder.imgThumbnail)
@@ -519,7 +592,7 @@ class VideoAdapter(
                 }
             }
         } else {
-            Glide.with(holder.itemView.context.applicationContext)
+            Glide.with(context.applicationContext)
                 .asBitmap()
                 .load(video.path)
                 .override(320, 180)

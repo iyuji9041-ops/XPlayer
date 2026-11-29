@@ -5,604 +5,425 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.text.Editable
-import android.text.TextWatcher
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import android.widget.EditText
-import android.widget.ImageButton
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.PopupMenu
-import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
+import coil.compose.AsyncImage
 import com.Shyam.xplayer.music.MusicPlayerManager
 import com.Shyam.xplayer.music.MusicTrack
-import com.bumptech.glide.Glide
+import com.Shyam.xplayer.ui.FullMusicPlayerSheet
+import com.Shyam.xplayer.ui.MiniMusicPlayerBar
+import com.Shyam.xplayer.util.DeleteTarget
+import com.Shyam.xplayer.util.MediaDeleteHelper
+import com.Shyam.xplayer.util.NovaIcons
+import com.Shyam.xplayer.util.PlaybackProgressStore
+import com.Shyam.xplayer.util.ThemeManager
+import com.Shyam.xplayer.util.XPlayerPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 
 data class VideoFolder(
     val id: String,
     val name: String,
+    val folderPath: String = "",
     var videoCount: Int = 0,
-    var hasUnfinishedVideos: Boolean = false
+    var unfinishedCount: Int = 0,
+    var hasUnfinishedVideos: Boolean = false,
+    var isMostRecentUnfinished: Boolean = false,
+    var lastUnfinishedVideoName: String = "",
+    var lastUnfinishedPositionMs: Long = 0L
 )
 
-data class DownloadedVideo(
+data class DownloadedMediaItem(
     val file: File,
     val name: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val isAudio: Boolean
 )
 
-class MainActivity : AppCompatActivity() {
+private data class MainDockTab(
+    val label: String,
+    val title: String,
+    @param:DrawableRes val iconRes: Int
+)
 
-    private enum class Tab { HOME, DOWNLOADS, MUSIC }
-    private var currentTab = Tab.HOME
+private val MAIN_DOCK_TABS = listOf(
+    MainDockTab("Videos", "Video Folders", R.drawable.ic_nav_home),
+    MainDockTab("Downloads", "Downloads", R.drawable.ic_nav_download),
+    MainDockTab("Music", "Music Player", R.drawable.ic_music)
+)
 
-    private val foldersList = ArrayList<VideoFolder>()
-    private val filteredFoldersList = ArrayList<VideoFolder>()
+class MainActivity : ComponentActivity() {
 
-    private val downloadsList = ArrayList<DownloadedVideo>()
-    private val filteredDownloadsList = ArrayList<DownloadedVideo>()
+    private val foldersState = mutableStateListOf<VideoFolder>()
+    private val downloadsState = mutableStateListOf<DownloadedMediaItem>()
+    private val musicState = mutableStateListOf<MusicTrack>()
 
-    private val musicList = ArrayList<MusicTrack>()
-    private val filteredMusicList = ArrayList<MusicTrack>()
+    private var isLoadingFolders by mutableStateOf(false)
+    private var isLoadingDownloads by mutableStateOf(false)
+    private var isLoadingMusic by mutableStateOf(false)
+    private var paletteState by mutableStateOf<XPlayerPalette?>(null)
+    private var showFullMusicSheet by mutableStateOf(false)
 
-    private lateinit var rvFolders: RecyclerView
-    private lateinit var rvDownloads: RecyclerView
-    private lateinit var rvMusic: RecyclerView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var tvTitle: TextView
-    private lateinit var tvEmptyTab: TextView
+    private var pendingDeleteAction: (() -> Unit)? = null
 
-    private lateinit var folderAdapter: FolderAdapter
-    private lateinit var downloadAdapter: DownloadAdapter
-    private lateinit var musicAdapter: MusicAdapter
-
-    private lateinit var layoutSearch: LinearLayout
-    private lateinit var etSearch: EditText
-
-    // Mini Player Views
-    private lateinit var layoutMiniPlayer: LinearLayout
-    private lateinit var tvMiniTitle: TextView
-    private lateinit var tvMiniArtist: TextView
-    private lateinit var btnMiniPlayPause: ImageButton
-
-    // Nav Views
-    private lateinit var navTabHome: View
-    private lateinit var navTabDownloads: View
-    private lateinit var navTabMusic: View
-    private lateinit var iconNavHome: ImageView
-    private lateinit var iconNavDownloads: ImageView
-    private lateinit var iconNavMusic: ImageView
-    private lateinit var tvNavHome: TextView
-    private lateinit var tvNavDownloads: TextView
-    private lateinit var tvNavMusic: TextView
+    private val deleteConfirmLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (MediaDeleteHelper.isResultApproved(result.resultCode)) {
+            pendingDeleteAction?.invoke()
+            Toast.makeText(this, "Deleted successfully", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Delete cancelled", Toast.LENGTH_SHORT).show()
+        }
+        pendingDeleteAction = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        setContentView(R.layout.activity_main)
+        enableEdgeToEdge()
+        paletteState = ThemeManager.getPalette(this)
+        ThemeManager.applySystemBars(this)
 
-        initViews()
-        setupWindowInsets()
-        setupAdapters()
-        setupNavigation()
-        setupSearch()
-        setupMiniPlayer()
+        if (intent.getBooleanExtra("open_music_controls", false) && MusicPlayerManager.getCurrentTrack() != null) {
+            showFullMusicSheet = true
+        }
+
+        setContent {
+            val palette = paletteState ?: ThemeManager.getPalette(this)
+            MaterialTheme(colorScheme = palette.colorScheme) {
+                XPlayerMainScreen(
+                    palette = palette,
+                    folders = foldersState,
+                    downloads = downloadsState,
+                    musicTracks = musicState,
+                    isLoadingFolders = isLoadingFolders,
+                    isLoadingDownloads = isLoadingDownloads,
+                    isLoadingMusic = isLoadingMusic,
+                    showFullMusicSheet = showFullMusicSheet,
+                    onShowFullMusicSheet = { showFullMusicSheet = it },
+                    onOpenFolder = { folder ->
+                        startActivity(
+                            Intent(this, VideosListActivity::class.java).apply {
+                                putExtra("folder_id", folder.id)
+                                putExtra("folder_name", folder.name)
+                            }
+                        )
+                    },
+                    onExcludeFolder = { folder -> excludeFolder(folder) },
+                    onDeleteFolder = { folder -> requestDeleteFolder(folder) },
+                    onPlayDownload = { item ->
+                        if (item.isAudio) {
+                            val track = MusicTrack(
+                                id = item.file.absolutePath.hashCode().toLong(),
+                                title = item.name.substringBeforeLast('.'),
+                                artist = "Downloaded Audio",
+                                album = "XPlayer Downloads",
+                                durationMs = 0L,
+                                path = item.file.absolutePath,
+                                uri = Uri.fromFile(item.file)
+                            )
+                            MusicPlayerManager.playTrack(this, listOf(track), 0)
+                            showFullMusicSheet = true
+                        } else {
+                            startActivity(
+                                Intent(this, PlayerActivity::class.java).apply {
+                                    putExtra("video_uri", item.file.absolutePath)
+                                    putExtra("video_title", item.name)
+                                }
+                            )
+                        }
+                    },
+                    onDeleteDownload = { item -> requestDeleteDownload(item) },
+                    onPlayMusic = { tracks, index ->
+                        MusicPlayerManager.playTrack(this, tracks, index)
+                        showFullMusicSheet = true
+                    },
+                    onOpenDownloader = {
+                        startActivity(Intent(this, OnlineStreamActivity::class.java))
+                    },
+                    onOpenSettings = {
+                        startActivity(Intent(this, SettingsActivity::class.java))
+                    },
+                    onRefreshTab = { tabIndex ->
+                        when (tabIndex) {
+                            0 -> loadFolders()
+                            1 -> loadDownloads()
+                            2 -> loadMusic()
+                        }
+                    }
+                )
+            }
+        }
 
         if (checkPermissions()) {
-            loadCurrentTabData()
+            loadAllTabs()
         } else {
             requestPermissions()
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra("open_music_controls", false) && MusicPlayerManager.getCurrentTrack() != null) {
+            showFullMusicSheet = true
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        // Highlight updates when coming back from watching video
-        if (currentTab == Tab.HOME && foldersList.isNotEmpty()) {
-            checkFolderHighlights()
+        val updatedPalette = ThemeManager.getPalette(this)
+        if (paletteState?.mode != updatedPalette.mode) {
+            paletteState = updatedPalette
+            ThemeManager.applySystemBars(this)
         }
-        updateMiniPlayerState()
-    }
-
-    private fun initViews() {
-        rvFolders = findViewById(R.id.rvFolders)
-        rvDownloads = findViewById(R.id.rvDownloads)
-        rvMusic = findViewById(R.id.rvMusic)
-        progressBar = findViewById(R.id.progressBar)
-        tvTitle = findViewById(R.id.tvTitle)
-        tvEmptyTab = findViewById(R.id.tvEmptyTab)
-
-        layoutSearch = findViewById(R.id.layoutMainSearch)
-        etSearch = findViewById(R.id.etMainSearch)
-
-        layoutMiniPlayer = findViewById(R.id.layoutMiniMusicPlayer)
-        tvMiniTitle = findViewById(R.id.tvMiniTrackTitle)
-        tvMiniArtist = findViewById(R.id.tvMiniArtist)
-        btnMiniPlayPause = findViewById(R.id.btnMiniPlayPause)
-
-        navTabHome = findViewById(R.id.navTabHome)
-        navTabDownloads = findViewById(R.id.navTabDownloads)
-        navTabMusic = findViewById(R.id.navTabMusic)
-        iconNavHome = findViewById(R.id.iconNavHome)
-        iconNavDownloads = findViewById(R.id.iconNavDownloads)
-        iconNavMusic = findViewById(R.id.iconNavMusic)
-        tvNavHome = findViewById(R.id.tvNavHome)
-        tvNavDownloads = findViewById(R.id.tvNavDownloads)
-        tvNavMusic = findViewById(R.id.tvNavMusic)
-
-        findViewById<ImageView>(R.id.btnPlayLink).setOnClickListener {
-            startActivity(Intent(this, OnlineStreamActivity::class.java))
-        }
-
-        findViewById<ImageView>(R.id.btnSettings).setOnClickListener {
-            startActivity(Intent(this, SettingsActivity::class.java))
-        }
-
-        findViewById<ImageView>(R.id.btnMainSearch).setOnClickListener {
-            layoutSearch.visibility = if (layoutSearch.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            if (layoutSearch.visibility == View.VISIBLE) {
-                etSearch.requestFocus()
-            } else {
-                etSearch.setText("")
-            }
-        }
-
-        findViewById<ImageButton>(R.id.btnCloseMainSearch).setOnClickListener {
-            layoutSearch.visibility = View.GONE
-            etSearch.setText("")
+        if (checkPermissions()) {
+            loadFolders()
+            loadDownloads()
         }
     }
 
-    private fun setupWindowInsets() {
-        val mainRoot = findViewById<View>(R.id.mainRoot)
-        val topHeader = findViewById<View>(R.id.top_header)
-        val bottomNav = findViewById<View>(R.id.bottomPlayerAndNavContainer)
-
-        ViewCompat.setOnApplyWindowInsetsListener(mainRoot) { _, insets ->
-            val statusBar = insets.getInsets(WindowInsetsCompat.Type.statusBars())
-            val navBar = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            val density = resources.displayMetrics.density
-
-            topHeader.setPadding(
-                (20 * density).toInt(),
-                statusBar.top + (10 * density).toInt(),
-                (20 * density).toInt(),
-                (10 * density).toInt()
-            )
-            bottomNav.setPadding(0, 0, 0, navBar.bottom)
-            insets
-        }
-    }
-
-    private fun setupAdapters() {
-        rvFolders.layoutManager = LinearLayoutManager(this)
-        folderAdapter = FolderAdapter(
-            folders = filteredFoldersList,
-            onClick = { folder ->
-                val intent = Intent(this, VideosListActivity::class.java)
-                intent.putExtra("folder_id", folder.id)
-                intent.putExtra("folder_name", folder.name)
-                startActivity(intent)
-            },
-            onOptionsClick = { view, folder ->
-                showFolderOptions(view, folder)
-            }
-        )
-        rvFolders.adapter = folderAdapter
-
-        rvDownloads.layoutManager = LinearLayoutManager(this)
-        downloadAdapter = DownloadAdapter(
-            downloads = filteredDownloadsList,
-            onClick = { item ->
-                val intent = Intent(this, PlayerActivity::class.java).apply {
-                    putExtra("video_uri", item.file.absolutePath)
-                    putExtra("video_title", item.name)
-                }
-                startActivity(intent)
-            },
-            onOptionsClick = { view, item ->
-                showDownloadOptions(view, item)
-            }
-        )
-        rvDownloads.adapter = downloadAdapter
-
-        rvMusic.layoutManager = LinearLayoutManager(this)
-        musicAdapter = MusicAdapter(
-            tracks = filteredMusicList,
-            onClick = { track, position ->
-                MusicPlayerManager.playTrack(this, filteredMusicList, position)
-            }
-        )
-        rvMusic.adapter = musicAdapter
-    }
-
-    private fun setupNavigation() {
-        navTabHome.setOnClickListener { switchTab(Tab.HOME) }
-        navTabDownloads.setOnClickListener { switchTab(Tab.DOWNLOADS) }
-        navTabMusic.setOnClickListener { switchTab(Tab.MUSIC) }
-    }
-
-    private fun switchTab(tab: Tab) {
-        currentTab = tab
-        val activeColor = Color.parseColor("#818CF8")
-        val inactiveColor = Color.parseColor("#80FFFFFF")
-
-        iconNavHome.setColorFilter(if (tab == Tab.HOME) activeColor else inactiveColor)
-        tvNavHome.setTextColor(if (tab == Tab.HOME) activeColor else inactiveColor)
-
-        iconNavDownloads.setColorFilter(if (tab == Tab.DOWNLOADS) activeColor else inactiveColor)
-        tvNavDownloads.setTextColor(if (tab == Tab.DOWNLOADS) activeColor else inactiveColor)
-
-        iconNavMusic.setColorFilter(if (tab == Tab.MUSIC) activeColor else inactiveColor)
-        tvNavMusic.setTextColor(if (tab == Tab.MUSIC) activeColor else inactiveColor)
-
-        rvFolders.visibility = if (tab == Tab.HOME) View.VISIBLE else View.GONE
-        rvDownloads.visibility = if (tab == Tab.DOWNLOADS) View.VISIBLE else View.GONE
-        rvMusic.visibility = if (tab == Tab.MUSIC) View.VISIBLE else View.GONE
-
-        tvTitle.text = when (tab) {
-            Tab.HOME -> "Video Folders"
-            Tab.DOWNLOADS -> "Downloads"
-            Tab.MUSIC -> "Music Player"
-        }
-
-        loadCurrentTabData()
-    }
-
-    private fun setupSearch() {
-        etSearch.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                filterCurrentTab(s?.toString() ?: "")
-            }
-            override fun afterTextChanged(s: Editable?) {}
-        })
-    }
-
-    private fun filterCurrentTab(query: String) {
-        val q = query.trim().lowercase()
-        when (currentTab) {
-            Tab.HOME -> {
-                filteredFoldersList.clear()
-                if (q.isEmpty()) {
-                    filteredFoldersList.addAll(foldersList)
-                } else {
-                    for (f in foldersList) {
-                        if (f.name.lowercase().contains(q)) filteredFoldersList.add(f)
-                    }
-                }
-                folderAdapter.notifyDataSetChanged()
-                tvEmptyTab.visibility = if (filteredFoldersList.isEmpty() && q.isNotEmpty()) View.VISIBLE else View.GONE
-                tvEmptyTab.text = "No folders matching '$query'"
-            }
-            Tab.DOWNLOADS -> {
-                filteredDownloadsList.clear()
-                if (q.isEmpty()) {
-                    filteredDownloadsList.addAll(downloadsList)
-                } else {
-                    for (d in downloadsList) {
-                        if (d.name.lowercase().contains(q)) filteredDownloadsList.add(d)
-                    }
-                }
-                downloadAdapter.notifyDataSetChanged()
-                tvEmptyTab.visibility = if (filteredDownloadsList.isEmpty() && q.isNotEmpty()) View.VISIBLE else View.GONE
-                tvEmptyTab.text = "No downloads matching '$query'"
-            }
-            Tab.MUSIC -> {
-                filteredMusicList.clear()
-                if (q.isEmpty()) {
-                    filteredMusicList.addAll(musicList)
-                } else {
-                    for (m in musicList) {
-                        if (m.title.lowercase().contains(q) || m.artist.lowercase().contains(q)) {
-                            filteredMusicList.add(m)
-                        }
-                    }
-                }
-                musicAdapter.notifyDataSetChanged()
-                tvEmptyTab.visibility = if (filteredMusicList.isEmpty() && q.isNotEmpty()) View.VISIBLE else View.GONE
-                tvEmptyTab.text = "No songs matching '$query'"
-            }
-        }
-    }
-
-    private fun setupMiniPlayer() {
-        btnMiniPlayPause.setOnClickListener {
-            MusicPlayerManager.togglePlayPause(this)
-        }
-
-        findViewById<ImageButton>(R.id.btnMiniNext).setOnClickListener {
-            MusicPlayerManager.playNext(this)
-        }
-
-        findViewById<ImageButton>(R.id.btnMiniClose).setOnClickListener {
-            MusicPlayerManager.stop()
-            layoutMiniPlayer.visibility = View.GONE
-        }
-
-        MusicPlayerManager.onTrackChanged = { track ->
-            runOnUiThread {
-                if (track != null) {
-                    layoutMiniPlayer.visibility = View.VISIBLE
-                    tvMiniTitle.text = track.title
-                    tvMiniArtist.text = track.artist
-                } else {
-                    layoutMiniPlayer.visibility = View.GONE
-                }
-            }
-        }
-
-        MusicPlayerManager.onPlaybackStateChanged = { isPlaying ->
-            runOnUiThread {
-                btnMiniPlayPause.setImageResource(
-                    if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-                )
-            }
-        }
-    }
-
-    private fun updateMiniPlayerState() {
-        val currentTrack = MusicPlayerManager.getCurrentTrack()
-        if (currentTrack != null) {
-            layoutMiniPlayer.visibility = View.VISIBLE
-            tvMiniTitle.text = currentTrack.title
-            tvMiniArtist.text = currentTrack.artist
-            btnMiniPlayPause.setImageResource(
-                if (MusicPlayerManager.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-            )
-        } else {
-            layoutMiniPlayer.visibility = View.GONE
-        }
-    }
-
-    private fun loadCurrentTabData() {
-        when (currentTab) {
-            Tab.HOME -> if (foldersList.isEmpty()) loadFolders()
-            Tab.DOWNLOADS -> loadDownloads()
-            Tab.MUSIC -> if (musicList.isEmpty()) loadMusic()
-        }
+    private fun loadAllTabs() {
+        loadFolders()
+        loadDownloads()
+        loadMusic()
     }
 
     private fun loadFolders() {
-        progressBar.visibility = View.VISIBLE
-        foldersList.clear()
-        filteredFoldersList.clear()
-
+        isLoadingFolders = foldersState.isEmpty()
         CoroutineScope(Dispatchers.IO).launch {
+            val excludedFolders = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+                .getStringSet("excluded_folders", emptySet()) ?: emptySet()
+            val lastUnfinishedPath = PlaybackProgressStore.getLastUnfinishedPath(this@MainActivity)
+
             val projection = arrayOf(
                 MediaStore.Video.Media.BUCKET_ID,
                 MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-                MediaStore.Video.Media.DATA
+                MediaStore.Video.Media.DATA,
+                MediaStore.Video.Media.DURATION
             )
-            val uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            val cursor = contentResolver.query(uri, projection, null, null, MediaStore.Video.Media.DATE_ADDED + " DESC")
-
             val folderMap = LinkedHashMap<String, VideoFolder>()
-            val progressPrefs = getSharedPreferences("VideoProgress", Context.MODE_PRIVATE)
 
-            cursor?.use {
-                val bucketIdCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_ID)
-                val bucketNameCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
-                val dataCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
+            contentResolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                null,
+                null,
+                MediaStore.Video.Media.DATE_ADDED + " DESC"
+            )?.use { cursor ->
+                val bucketIdCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_ID)
+                val bucketNameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
+                val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
 
-                while (it.moveToNext()) {
-                    val bucketId = it.getString(bucketIdCol)
-                    val bucketName = it.getString(bucketNameCol) ?: "Unknown"
-                    val path = it.getString(dataCol) ?: ""
+                while (cursor.moveToNext()) {
+                    val bucketId = cursor.getString(bucketIdCol) ?: continue
+                    val bucketName = cursor.getString(bucketNameCol) ?: "Unknown"
+                    val path = cursor.getString(dataCol) ?: ""
+                    val durationMs = if (durCol != -1) cursor.getLong(durCol) else 0L
 
-                    val folder = folderMap.getOrPut(bucketId) { VideoFolder(bucketId, bucketName) }
+                    if (excludedFolders.contains(bucketName) || excludedFolders.contains(bucketId)) {
+                        continue
+                    }
+                    if (path.isNotEmpty() && !File(path).exists()) {
+                        continue
+                    }
+
+                    val parentPath = File(path).parentFile?.absolutePath ?: ""
+                    val folder = folderMap.getOrPut(bucketId) {
+                        VideoFolder(id = bucketId, name = bucketName, folderPath = parentPath)
+                    }
                     folder.videoCount++
 
-                    if (!folder.hasUnfinishedVideos && path.isNotEmpty()) {
-                        val savedProgress = progressPrefs.getLong(path, 0L)
-                        val totalDuration = progressPrefs.getLong("${path}_total", 0L)
-                        if (savedProgress > 5000L && (totalDuration == 0L || savedProgress < totalDuration - 5000L)) {
-                            folder.hasUnfinishedVideos = true
-                        }
-                    }
-                }
-            }
-
-            withContext(Dispatchers.Main) {
-                progressBar.visibility = View.GONE
-                foldersList.addAll(folderMap.values)
-                filteredFoldersList.addAll(foldersList)
-                folderAdapter.notifyDataSetChanged()
-                tvEmptyTab.visibility = if (foldersList.isEmpty()) View.VISIBLE else View.GONE
-                tvEmptyTab.text = "No video folders found on device"
-            }
-        }
-    }
-
-    private fun checkFolderHighlights() {
-        CoroutineScope(Dispatchers.IO).launch {
-            val progressPrefs = getSharedPreferences("VideoProgress", Context.MODE_PRIVATE)
-            val projection = arrayOf(MediaStore.Video.Media.BUCKET_ID, MediaStore.Video.Media.DATA)
-            val uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            val cursor = contentResolver.query(uri, projection, null, null, null)
-
-            val unfinishedFolderIds = HashSet<String>()
-            cursor?.use {
-                val bucketCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_ID)
-                val dataCol = it.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
-                while (it.moveToNext()) {
-                    val bucketId = it.getString(bucketCol)
-                    val path = it.getString(dataCol) ?: ""
                     if (path.isNotEmpty()) {
-                        val saved = progressPrefs.getLong(path, 0L)
-                        val total = progressPrefs.getLong("${path}_total", 0L)
-                        if (saved > 5000L && (total == 0L || saved < total - 5000L)) {
-                            unfinishedFolderIds.add(bucketId)
+                        val unfinished = PlaybackProgressStore.getUnfinishedInfo(
+                            this@MainActivity,
+                            path,
+                            durationMs
+                        )
+                        if (unfinished != null) {
+                            folder.hasUnfinishedVideos = true
+                            folder.unfinishedCount++
+                            if (path == lastUnfinishedPath || folder.lastUnfinishedVideoName.isEmpty()) {
+                                folder.lastUnfinishedVideoName = unfinished.fileName
+                                folder.lastUnfinishedPositionMs = unfinished.positionMs
+                            }
+                            if (path == lastUnfinishedPath) {
+                                folder.isMostRecentUnfinished = true
+                            }
                         }
                     }
                 }
             }
 
+            val sortedFolders = folderMap.values.sortedWith(
+                compareByDescending<VideoFolder> { it.isMostRecentUnfinished }
+                    .thenByDescending { it.hasUnfinishedVideos }
+            )
+
             withContext(Dispatchers.Main) {
-                for (folder in foldersList) {
-                    folder.hasUnfinishedVideos = unfinishedFolderIds.contains(folder.id)
-                }
-                folderAdapter.notifyDataSetChanged()
+                foldersState.clear()
+                foldersState.addAll(sortedFolders)
+                isLoadingFolders = false
             }
         }
     }
 
-    private fun showFolderOptions(view: View, folder: VideoFolder) {
-        val popup = PopupMenu(this, view)
-        popup.menu.add(0, 1, 0, "Open Folder")
-        popup.menu.add(0, 2, 1, "Delete Folder")
-
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1 -> {
-                    val intent = Intent(this, VideosListActivity::class.java)
-                    intent.putExtra("folder_id", folder.id)
-                    intent.putExtra("folder_name", folder.name)
-                    startActivity(intent)
-                }
-                2 -> {
-                    AlertDialog.Builder(this)
-                        .setTitle("Delete Folder '${folder.name}'?")
-                        .setMessage("This will delete all ${folder.videoCount} videos in this folder from your device storage.")
-                        .setPositiveButton("Delete") { _, _ ->
-                            deleteFolderVideos(folder)
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
-            }
-            true
-        }
-        popup.show()
+    private fun excludeFolder(folder: VideoFolder) {
+        val prefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+        val current = HashSet(prefs.getStringSet("excluded_folders", emptySet()) ?: emptySet())
+        current.add(folder.name)
+        prefs.edit().putStringSet("excluded_folders", current).apply()
+        foldersState.remove(folder)
+        Toast.makeText(this, "'${folder.name}' hidden from Videos tab. Restore from Settings.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun deleteFolderVideos(folder: VideoFolder) {
-        progressBar.visibility = View.VISIBLE
+    private fun requestDeleteFolder(folder: VideoFolder) {
+        isLoadingFolders = true
         CoroutineScope(Dispatchers.IO).launch {
-            val selection = "${MediaStore.Video.Media.BUCKET_ID} = ?"
-            val selectionArgs = arrayOf(folder.id)
-            val rows = try {
-                contentResolver.delete(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, selection, selectionArgs)
-            } catch (e: Exception) {
-                0
-            }
+            val targets = MediaDeleteHelper.resolveVideoIdsInFolder(this@MainActivity, folder.id)
+            val outcome = MediaDeleteHelper.deleteTargets(this@MainActivity, targets)
 
             withContext(Dispatchers.Main) {
-                progressBar.visibility = View.GONE
-                foldersList.remove(folder)
-                filteredFoldersList.remove(folder)
-                folderAdapter.notifyDataSetChanged()
-                Toast.makeText(this@MainActivity, "Folder deleted ($rows videos removed)", Toast.LENGTH_SHORT).show()
+                isLoadingFolders = false
+                when {
+                    outcome.pendingIntentSender != null -> {
+                        pendingDeleteAction = {
+                            loadFolders()
+                            loadDownloads()
+                        }
+                        MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
+                    }
+                    outcome.deletedImmediately -> {
+                        foldersState.remove(folder)
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Deleted '${folder.name}' (${outcome.deletedPaths.size} videos removed)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        loadFolders()
+                    }
+                    else -> {
+                        Toast.makeText(this@MainActivity, "Could not delete folder videos", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
     }
 
     private fun loadDownloads() {
-        progressBar.visibility = View.VISIBLE
-        downloadsList.clear()
-        filteredDownloadsList.clear()
-
+        isLoadingDownloads = downloadsState.isEmpty()
         CoroutineScope(Dispatchers.IO).launch {
             val candidateDirs = listOf(
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NovaGet"),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "XPlayer"),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "XPlayer"),
                 File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "XPlayer"),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NovaGet"),
                 File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "NovaGet")
             )
-
             val videoExtensions = setOf("mp4", "mkv", "webm", "avi", "mov")
-            val foundFiles = ArrayList<DownloadedVideo>()
+            val audioExtensions = setOf("mp3", "m4a", "opus", "aac", "wav")
+            val seenPaths = HashSet<String>()
+            val found = ArrayList<DownloadedMediaItem>()
 
             for (dir in candidateDirs) {
                 if (dir.exists() && dir.isDirectory) {
                     val files = dir.listFiles { f ->
-                        f.isFile && videoExtensions.contains(f.extension.lowercase())
-                    }
-                    if (files != null) {
-                        for (f in files) {
-                            foundFiles.add(DownloadedVideo(f, f.name, f.length()))
+                        val ext = f.extension.lowercase()
+                        f.isFile && (videoExtensions.contains(ext) || audioExtensions.contains(ext))
+                    } ?: continue
+
+                    for (f in files) {
+                        val canonical = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                        if (seenPaths.add(canonical)) {
+                            val isAudio = audioExtensions.contains(f.extension.lowercase())
+                            found.add(DownloadedMediaItem(f, f.name, f.length(), isAudio))
                         }
                     }
                 }
             }
-
-            foundFiles.sortByDescending { it.file.lastModified() }
+            found.sortByDescending { it.file.lastModified() }
 
             withContext(Dispatchers.Main) {
-                progressBar.visibility = View.GONE
-                downloadsList.addAll(foundFiles)
-                filteredDownloadsList.addAll(downloadsList)
-                downloadAdapter.notifyDataSetChanged()
-                tvEmptyTab.visibility = if (downloadsList.isEmpty()) View.VISIBLE else View.GONE
-                tvEmptyTab.text = "No downloaded videos found.\nTap link button above to download videos with yt-dlp."
+                downloadsState.clear()
+                downloadsState.addAll(found)
+                isLoadingDownloads = false
             }
         }
     }
 
-    private fun showDownloadOptions(view: View, item: DownloadedVideo) {
-        val popup = PopupMenu(this, view)
-        popup.menu.add(0, 1, 0, "Play")
-        popup.menu.add(0, 2, 1, "Delete")
-
-        popup.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                1 -> {
-                    val intent = Intent(this, PlayerActivity::class.java).apply {
-                        putExtra("video_uri", item.file.absolutePath)
-                        putExtra("video_title", item.name)
+    private fun requestDeleteDownload(item: DownloadedMediaItem) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val outcome = MediaDeleteHelper.deleteTargets(
+                this@MainActivity,
+                listOf(DeleteTarget(filePath = item.file.absolutePath, isAudio = item.isAudio))
+            )
+            withContext(Dispatchers.Main) {
+                when {
+                    outcome.pendingIntentSender != null -> {
+                        pendingDeleteAction = { loadDownloads() }
+                        MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
                     }
-                    startActivity(intent)
-                }
-                2 -> {
-                    AlertDialog.Builder(this)
-                        .setTitle("Delete Download?")
-                        .setMessage("Delete '${item.name}' from storage?")
-                        .setPositiveButton("Delete") { _, _ ->
-                            if (item.file.delete()) {
-                                downloadsList.remove(item)
-                                filteredDownloadsList.remove(item)
-                                downloadAdapter.notifyDataSetChanged()
-                                Toast.makeText(this, "File deleted", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
+                    outcome.deletedImmediately -> {
+                        downloadsState.remove(item)
+                        Toast.makeText(this@MainActivity, "File deleted", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        Toast.makeText(this@MainActivity, "Could not delete file", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
-            true
         }
-        popup.show()
     }
 
     private fun loadMusic() {
-        progressBar.visibility = View.VISIBLE
-        musicList.clear()
-        filteredMusicList.clear()
-
+        isLoadingMusic = musicState.isEmpty()
         CoroutineScope(Dispatchers.IO).launch {
             val projection = arrayOf(
                 MediaStore.Audio.Media._ID,
@@ -613,38 +434,38 @@ class MainActivity : AppCompatActivity() {
                 MediaStore.Audio.Media.DATA
             )
             val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
-            val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-            val cursor = contentResolver.query(uri, projection, selection, null, MediaStore.Audio.Media.TITLE + " ASC")
-
             val tracks = ArrayList<MusicTrack>()
-            cursor?.use {
-                val idCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val titleCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                val artistCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                val albumCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                val durCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                val dataCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
-                while (it.moveToNext()) {
-                    val id = it.getLong(idCol)
-                    val title = it.getString(titleCol) ?: "Audio"
-                    val artist = it.getString(artistCol) ?: "Unknown Artist"
-                    val album = it.getString(albumCol) ?: "Unknown Album"
-                    val dur = it.getLong(durCol)
-                    val path = it.getString(dataCol) ?: ""
+            contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                null,
+                MediaStore.Audio.Media.TITLE + " ASC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val title = cursor.getString(titleCol) ?: "Audio"
+                    val artist = cursor.getString(artistCol) ?: "Unknown Artist"
+                    val album = cursor.getString(albumCol) ?: "Unknown Album"
+                    val dur = cursor.getLong(durCol)
+                    val path = cursor.getString(dataCol) ?: ""
                     val trackUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-
                     tracks.add(MusicTrack(id, title, artist, album, dur, path, trackUri))
                 }
             }
 
             withContext(Dispatchers.Main) {
-                progressBar.visibility = View.GONE
-                musicList.addAll(tracks)
-                filteredMusicList.addAll(musicList)
-                musicAdapter.notifyDataSetChanged()
-                tvEmptyTab.visibility = if (musicList.isEmpty()) View.VISIBLE else View.GONE
-                tvEmptyTab.text = "No music files found on device"
+                musicState.clear()
+                musicState.addAll(tracks)
+                isLoadingMusic = false
             }
         }
     }
@@ -652,153 +473,839 @@ class MainActivity : AppCompatActivity() {
     private fun checkPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
         } else {
             ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
     }
 
     private fun requestPermissions() {
+        val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO),
-                100
-            )
+            perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE),
-                100
-            )
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
+        ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            loadCurrentTabData()
+            loadAllTabs()
         }
     }
 }
 
-// =====================================
-// FOLDER ADAPTER
-// =====================================
-class FolderAdapter(
-    private val folders: List<VideoFolder>,
-    private val onClick: (VideoFolder) -> Unit,
-    private val onOptionsClick: (View, VideoFolder) -> Unit
-) : RecyclerView.Adapter<FolderAdapter.FolderViewHolder>() {
+@Composable
+private fun XPlayerMainScreen(
+    palette: XPlayerPalette,
+    folders: List<VideoFolder>,
+    downloads: List<DownloadedMediaItem>,
+    musicTracks: List<MusicTrack>,
+    isLoadingFolders: Boolean,
+    isLoadingDownloads: Boolean,
+    isLoadingMusic: Boolean,
+    showFullMusicSheet: Boolean,
+    onShowFullMusicSheet: (Boolean) -> Unit,
+    onOpenFolder: (VideoFolder) -> Unit,
+    onExcludeFolder: (VideoFolder) -> Unit,
+    onDeleteFolder: (VideoFolder) -> Unit,
+    onPlayDownload: (DownloadedMediaItem) -> Unit,
+    onDeleteDownload: (DownloadedMediaItem) -> Unit,
+    onPlayMusic: (List<MusicTrack>, Int) -> Unit,
+    onOpenDownloader: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onRefreshTab: (Int) -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { MAIN_DOCK_TABS.size })
 
-    class FolderViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        val root: View = view.findViewById(R.id.folderCardRoot)
-        val tvFolderName: TextView = view.findViewById(R.id.tvFolderName)
-        val tvFolderCount: TextView = view.findViewById(R.id.tvFolderCount)
-        val tvResumeTag: TextView = view.findViewById(R.id.tvFolderResumeTag)
-        val viewDot: View = view.findViewById(R.id.viewFolderUnfinishedDot)
-        val btnOptions: ImageButton = view.findViewById(R.id.btnFolderOptions)
-    }
+    var isSearchVisible by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): FolderViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_folder_view, parent, false)
-        return FolderViewHolder(view)
-    }
+    val currentTrack by MusicPlayerManager.currentTrackFlow.collectAsState()
+    val isMusicPlaying by MusicPlayerManager.isPlayingFlow.collectAsState()
 
-    override fun onBindViewHolder(holder: FolderViewHolder, position: Int) {
-        val folder = folders[position]
-        holder.tvFolderName.text = folder.name
-        holder.tvFolderCount.text = "${folder.videoCount} videos"
+    var pendingFolderDeleteConfirm by remember { mutableStateOf<VideoFolder?>(null) }
+    var pendingDownloadDeleteConfirm by remember { mutableStateOf<DownloadedMediaItem?>(null) }
 
-        if (folder.hasUnfinishedVideos) {
-            holder.tvResumeTag.visibility = View.VISIBLE
-            holder.viewDot.visibility = View.VISIBLE
-        } else {
-            holder.tvResumeTag.visibility = View.GONE
-            holder.viewDot.visibility = View.GONE
+    fun switchToTab(targetPage: Int) {
+        if (targetPage == pagerState.currentPage) return
+        scope.launch {
+            if (abs(targetPage - pagerState.currentPage) > 1) {
+                pagerState.scrollToPage(targetPage)
+            } else {
+                pagerState.animateScrollToPage(targetPage, animationSpec = tween(220))
+            }
         }
-
-        holder.root.setOnClickListener { onClick(folder) }
-        holder.btnOptions.setOnClickListener { onOptionsClick(it, folder) }
     }
 
-    override fun getItemCount() = folders.size
+    val activeTab = MAIN_DOCK_TABS[pagerState.currentPage]
+    val bottomDockReservedPadding = if (currentTrack != null) 168.dp else 96.dp
+
+    Scaffold(
+        containerColor = palette.background,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top)
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Top Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = activeTab.title,
+                        color = palette.textPrimary,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    HeaderCircleButton(
+                        palette = palette,
+                        onClick = {
+                            isSearchVisible = !isSearchVisible
+                            if (!isSearchVisible) searchQuery = ""
+                        }
+                    ) {
+                        Icon(
+                            imageVector = NovaIcons.Search,
+                            contentDescription = "Search",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    HeaderCircleButton(palette = palette, onClick = onOpenDownloader) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_link),
+                            contentDescription = "Stream & Download",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    HeaderCircleButton(palette = palette, onClick = onOpenSettings) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_settings_gear),
+                            contentDescription = "Settings",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                // Expandable Search Bar
+                AnimatedVisibility(
+                    visible = isSearchVisible,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.surfaceContainerHigh)
+                            .border(1.dp, palette.outlineVariant, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = NovaIcons.Search,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "Search ${activeTab.label.lowercase()}...",
+                                    color = palette.textSecondary,
+                                    fontSize = 14.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = palette.textPrimary, fontSize = 14.sp),
+                                cursorBrush = SolidColor(palette.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = NovaIcons.Close,
+                                contentDescription = "Clear",
+                                tint = palette.textSecondary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable { searchQuery = "" }
+                            )
+                        }
+                    }
+                }
+
+                // Fast HorizontalPager across the 3 tabs
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 2,
+                    modifier = Modifier.weight(1f)
+                ) { page ->
+                    val q = searchQuery.trim().lowercase()
+                    when (page) {
+                        0 -> {
+                            val filtered = remember(folders.size, folders.toList(), q) {
+                                if (q.isEmpty()) folders else folders.filter { it.name.lowercase().contains(q) }
+                            }
+                            FoldersTabContent(
+                                palette = palette,
+                                folders = filtered,
+                                isLoading = isLoadingFolders,
+                                bottomPadding = bottomDockReservedPadding,
+                                onOpenFolder = onOpenFolder,
+                                onExcludeFolder = onExcludeFolder,
+                                onRequestDeleteFolder = { pendingFolderDeleteConfirm = it },
+                                onRefresh = { onRefreshTab(0) }
+                            )
+                        }
+                        1 -> {
+                            val filtered = remember(downloads.size, downloads.toList(), q) {
+                                if (q.isEmpty()) downloads else downloads.filter { it.name.lowercase().contains(q) }
+                            }
+                            DownloadsTabContent(
+                                palette = palette,
+                                downloads = filtered,
+                                isLoading = isLoadingDownloads,
+                                bottomPadding = bottomDockReservedPadding,
+                                onPlayDownload = onPlayDownload,
+                                onRequestDeleteDownload = { pendingDownloadDeleteConfirm = it },
+                                onOpenDownloader = onOpenDownloader
+                            )
+                        }
+                        else -> {
+                            val filtered = remember(musicTracks.size, musicTracks.toList(), q) {
+                                if (q.isEmpty()) musicTracks else musicTracks.filter {
+                                    it.title.lowercase().contains(q) || it.artist.lowercase().contains(q)
+                                }
+                            }
+                            MusicTabContent(
+                                palette = palette,
+                                tracks = filtered,
+                                currentTrack = currentTrack,
+                                isPlaying = isMusicPlaying,
+                                isLoading = isLoadingMusic,
+                                bottomPadding = bottomDockReservedPadding,
+                                onPlayTrack = { idx -> onPlayMusic(filtered, idx) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Bottom area: Mini Music Player + Multitask-Launcher style FloatingBottomDock
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                currentTrack?.let { track ->
+                    MiniMusicPlayerBar(
+                        track = track,
+                        isPlaying = isMusicPlaying,
+                        palette = palette,
+                        onOpenFullPlayer = { onShowFullMusicSheet(true) },
+                        onPrev = { MusicPlayerManager.playPrevious(context) },
+                        onPlayPause = { MusicPlayerManager.togglePlayPause(context) },
+                        onNext = { MusicPlayerManager.playNext(context) },
+                        onClose = { MusicPlayerManager.stop(context) }
+                    )
+                }
+
+                FloatingBottomDock(
+                    selectedIndex = pagerState.currentPage,
+                    palette = palette,
+                    onSelect = { switchToTab(it) }
+                )
+            }
+        }
+    }
+
+    if (showFullMusicSheet && currentTrack != null) {
+        FullMusicPlayerSheet(
+            palette = palette,
+            onDismiss = { onShowFullMusicSheet(false) }
+        )
+    }
+
+    pendingFolderDeleteConfirm?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { pendingFolderDeleteConfirm = null },
+            title = { Text("Delete Folder '${folder.name}'?") },
+            text = { Text("This will delete all ${folder.videoCount} videos in this folder from your device storage.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = folder
+                    pendingFolderDeleteConfirm = null
+                    onDeleteFolder(target)
+                }) { Text("Delete", color = Color(0xFFEF4444)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingFolderDeleteConfirm = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    pendingDownloadDeleteConfirm?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDownloadDeleteConfirm = null },
+            title = { Text("Delete File?") },
+            text = { Text("Delete '${item.name}' from device storage?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = item
+                    pendingDownloadDeleteConfirm = null
+                    onDeleteDownload(target)
+                }) { Text("Delete", color = Color(0xFFEF4444)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDownloadDeleteConfirm = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
-// =====================================
-// DOWNLOAD ADAPTER
-// =====================================
-class DownloadAdapter(
-    private val downloads: List<DownloadedVideo>,
-    private val onClick: (DownloadedVideo) -> Unit,
-    private val onOptionsClick: (View, DownloadedVideo) -> Unit
-) : RecyclerView.Adapter<DownloadAdapter.DownloadViewHolder>() {
-
-    class DownloadViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        val tvTitle: TextView = view.findViewById(R.id.tvDownloadTitle)
-        val tvMeta: TextView = view.findViewById(R.id.tvDownloadMeta)
-        val imgThumb: ImageView = view.findViewById(R.id.imgDownloadThumb)
-        val btnOptions: ImageButton = view.findViewById(R.id.btnDownloadOptions)
+@Composable
+private fun HeaderCircleButton(
+    palette: XPlayerPalette,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        shape = CircleShape,
+        color = palette.surfaceContainerHigh,
+        border = BorderStroke(1.dp, palette.outlineVariant.copy(alpha = 0.6f)),
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable { onClick() }
+    ) {
+        Box(contentAlignment = Alignment.Center) { content() }
     }
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): DownloadViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_download_video, parent, false)
-        return DownloadViewHolder(view)
-    }
-
-    override fun onBindViewHolder(holder: DownloadViewHolder, position: Int) {
-        val item = downloads[position]
-        holder.tvTitle.text = item.name
-        val mb = item.sizeBytes / (1024 * 1024f)
-        val ext = item.file.extension.uppercase()
-        holder.tvMeta.text = String.format("%s • %.1f MB", ext, mb)
-
-        Glide.with(holder.itemView.context.applicationContext)
-            .asBitmap()
-            .load(item.file.absolutePath)
-            .override(240, 140)
-            .into(holder.imgThumb)
-
-        holder.itemView.setOnClickListener { onClick(item) }
-        holder.btnOptions.setOnClickListener { onOptionsClick(it, item) }
-    }
-
-    override fun getItemCount() = downloads.size
 }
 
-// =====================================
-// MUSIC ADAPTER
-// =====================================
-class MusicAdapter(
-    private val tracks: List<MusicTrack>,
-    private val onClick: (MusicTrack, Int) -> Unit
-) : RecyclerView.Adapter<MusicAdapter.MusicViewHolder>() {
+@Composable
+private fun FloatingBottomDock(
+    selectedIndex: Int,
+    palette: XPlayerPalette,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(32.dp),
+        color = palette.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = palette.outlineVariant.copy(alpha = 0.6f)
+        ),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            MAIN_DOCK_TABS.forEachIndexed { index, tab ->
+                val selected = selectedIndex == index
+                val pillColor = if (selected) palette.primaryContainer else Color.Transparent
+                val contentColor = if (selected) palette.onPrimaryContainer else palette.textSecondary
 
-    class MusicViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        val tvTitle: TextView = view.findViewById(R.id.tvMusicTitle)
-        val tvArtist: TextView = view.findViewById(R.id.tvMusicArtist)
-        val tvDuration: TextView = view.findViewById(R.id.tvMusicDuration)
-        val btnPlayAction: ImageButton = view.findViewById(R.id.btnMusicPlayAction)
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = pillColor,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(24.dp))
+                        .clickable { onSelect(index) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(tab.iconRes),
+                            contentDescription = tab.label,
+                            tint = contentColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FoldersTabContent(
+    palette: XPlayerPalette,
+    folders: List<VideoFolder>,
+    isLoading: Boolean,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    onOpenFolder: (VideoFolder) -> Unit,
+    onExcludeFolder: (VideoFolder) -> Unit,
+    onRequestDeleteFolder: (VideoFolder) -> Unit,
+    onRefresh: () -> Unit
+) {
+    if (isLoading && folders.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = palette.accent)
+        }
+        return
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): MusicViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_music_track, parent, false)
-        return MusicViewHolder(view)
+    if (folders.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("No video folders found on device", color = palette.textSecondary, fontSize = 15.sp)
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(onClick = onRefresh) {
+                    Text("Rescan Storage")
+                }
+            }
+        }
+        return
     }
 
-    override fun onBindViewHolder(holder: MusicViewHolder, position: Int) {
-        val track = tracks[position]
-        holder.tvTitle.text = track.title
-        holder.tvArtist.text = track.artist
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(folders, key = { it.id }) { folder ->
+            FolderCard(
+                palette = palette,
+                folder = folder,
+                onClick = { onOpenFolder(folder) },
+                onExclude = { onExcludeFolder(folder) },
+                onDelete = { onRequestDeleteFolder(folder) }
+            )
+        }
+    }
+}
 
-        val totalSec = track.durationMs / 1000
-        val m = totalSec / 60
-        val s = totalSec % 60
-        holder.tvDuration.text = String.format("%02d:%02d", m, s)
+@Composable
+private fun FolderCard(
+    palette: XPlayerPalette,
+    folder: VideoFolder,
+    onClick: () -> Unit,
+    onExclude: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val highlighted = folder.hasUnfinishedVideos
 
-        holder.itemView.setOnClickListener { onClick(track, position) }
-        holder.btnPlayAction.setOnClickListener { onClick(track, position) }
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = if (highlighted) palette.cardHighlight else palette.card,
+        border = BorderStroke(
+            width = if (highlighted) 1.5.dp else 1.dp,
+            color = if (highlighted) palette.accent else palette.outlineVariant.copy(alpha = 0.45f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(modifier = Modifier.size(54.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (highlighted) palette.accent.copy(alpha = 0.2f)
+                            else palette.surfaceContainerHigh
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_flat_folder),
+                        contentDescription = null,
+                        tint = if (highlighted) palette.accent else palette.textPrimary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+                if (highlighted) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent)
+                            .border(2.dp, palette.cardHighlight, CircleShape)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(14.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = folder.name,
+                    color = palette.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (folder.videoCount == 1) "1 video" else "${folder.videoCount} videos",
+                        color = palette.textSecondary,
+                        fontSize = 13.sp
+                    )
+                    if (highlighted) {
+                        val badgeLabel = when {
+                            folder.isMostRecentUnfinished -> "Continue Watching"
+                            folder.unfinishedCount > 1 -> "${folder.unfinishedCount} Unfinished"
+                            else -> "Unfinished Video"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.primaryContainer
+                        ) {
+                            Text(
+                                text = badgeLabel,
+                                color = palette.onPrimaryContainer,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (highlighted && folder.lastUnfinishedVideoName.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Last watched: ${folder.lastUnfinishedVideoName} • ${
+                            PlaybackProgressStore.formatDuration(folder.lastUnfinishedPositionMs)
+                        }",
+                        color = palette.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(
+                        painter = painterResource(android.R.drawable.ic_menu_more),
+                        contentDescription = "Folder Options",
+                        tint = palette.textSecondary
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Open Folder") },
+                        onClick = {
+                            menuExpanded = false
+                            onClick()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Exclude Folder") },
+                        onClick = {
+                            menuExpanded = false
+                            onExclude()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete Folder", color = Color(0xFFEF4444)) },
+                        onClick = {
+                            menuExpanded = false
+                            onDelete()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadsTabContent(
+    palette: XPlayerPalette,
+    downloads: List<DownloadedMediaItem>,
+    isLoading: Boolean,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    onPlayDownload: (DownloadedMediaItem) -> Unit,
+    onRequestDeleteDownload: (DownloadedMediaItem) -> Unit,
+    onOpenDownloader: () -> Unit
+) {
+    if (isLoading && downloads.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = palette.accent)
+        }
+        return
     }
 
-    override fun getItemCount() = tracks.size
+    if (downloads.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "No downloaded videos or audio found.\nPaste a link to download with yt-dlp & FFmpeg.",
+                    color = palette.textSecondary,
+                    fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Button(onClick = onOpenDownloader) {
+                    Text("Open Stream & Downloader")
+                }
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(downloads, key = { it.file.absolutePath }) { item ->
+            var menuExpanded by remember { mutableStateOf(false) }
+            val mb = item.sizeBytes / (1024f * 1024f)
+            val ext = item.file.extension.uppercase()
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.card,
+                border = BorderStroke(1.dp, palette.outlineVariant.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { onPlayDownload(item) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 88.dp, height = 56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (item.isAudio) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_music),
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        } else {
+                            AsyncImage(
+                                model = item.file,
+                                contentDescription = item.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.name,
+                            color = palette.textPrimary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = String.format("%s • %.1f MB", ext, mb),
+                            color = palette.textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(
+                                painter = painterResource(android.R.drawable.ic_menu_more),
+                                contentDescription = "Options",
+                                tint = palette.textSecondary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Play") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPlayDownload(item)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete", color = Color(0xFFEF4444)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRequestDeleteDownload(item)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MusicTabContent(
+    palette: XPlayerPalette,
+    tracks: List<MusicTrack>,
+    currentTrack: MusicTrack?,
+    isPlaying: Boolean,
+    isLoading: Boolean,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    onPlayTrack: (Int) -> Unit
+) {
+    if (isLoading && tracks.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = palette.accent)
+        }
+        return
+    }
+
+    if (tracks.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("No audio files found on device", color = palette.textSecondary, fontSize = 15.sp)
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
+            val isCurrent = currentTrack?.id == track.id
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (isCurrent) palette.cardHighlight else palette.card,
+                border = BorderStroke(
+                    width = if (isCurrent) 1.5.dp else 1.dp,
+                    color = if (isCurrent) palette.accent else palette.outlineVariant.copy(alpha = 0.4f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onPlayTrack(index) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (isCurrent) palette.accent else palette.surfaceContainerHigh
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(
+                                if (isCurrent && isPlaying) android.R.drawable.ic_media_pause else R.drawable.ic_music
+                            ),
+                            contentDescription = null,
+                            tint = if (isCurrent) Color.White else palette.accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            color = if (isCurrent) palette.accent else palette.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = track.artist,
+                            color = palette.textSecondary,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Text(
+                        text = formatTime(track.durationMs),
+                        color = palette.textSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+    }
 }

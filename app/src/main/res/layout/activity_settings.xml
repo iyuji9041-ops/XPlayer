@@ -351,12 +351,12 @@
                          android:text="App Theme Mode" />
 
                     <TextView
+                         android:id="@+id/tvThemeSubtitle"
                          android:layout_height="wrap_content"
                          android:layout_width="wrap_content"
                          android:textSize="13sp"
                          android:textColor="#80FFFFFF"
                          android:layout_marginTop="2dp"
-                         android:id="@+id/tvThemeSubtitle"
                          android:text="Deep AMOLED Dark" />
 
                 </LinearLayout>
@@ -759,6 +759,7 @@
                          android:text="Directory Exclusion Scan" />
 
                     <TextView
+                         android:id="@+id/tvExcludeSubtitle"
                          android:layout_height="wrap_content"
                          android:layout_width="wrap_content"
                          android:textSize="13sp"
@@ -811,6 +812,51 @@
                          android:textColor="#80FFFFFF"
                          android:layout_marginTop="2dp"
                          android:text="Delete history, cache and search logs" />
+
+                </LinearLayout>
+
+            </RelativeLayout>
+
+            <RelativeLayout
+                 android:layout_height="wrap_content"
+                 android:layout_width="match_parent"
+                 android:background="?attr/selectableItemBackground"
+                 android:clickable="true"
+                 android:paddingVertical="16dp"
+                 android:paddingHorizontal="24dp"
+                 android:focusable="true"
+                 android:id="@+id/panelPrivacyPolicy">
+
+                <ImageView
+                     android:layout_height="24dp"
+                     android:layout_width="24dp"
+                     android:src="@android:drawable/ic_menu_info_details"
+                     android:layout_centerVertical="true"
+                     app:tint="#B3FFFFFF"
+                     android:id="@+id/iconPrivacy" />
+
+                <LinearLayout
+                     android:layout_height="wrap_content"
+                     android:layout_width="match_parent"
+                     android:layout_toEndOf="@id/iconPrivacy"
+                     android:layout_centerVertical="true"
+                     android:orientation="vertical"
+                     android:layout_marginStart="20dp">
+
+                    <TextView
+                         android:layout_height="wrap_content"
+                         android:layout_width="wrap_content"
+                         android:textSize="16sp"
+                         android:textColor="#FFFFFF"
+                         android:text="Privacy Policy" />
+
+                    <TextView
+                         android:layout_height="wrap_content"
+                         android:layout_width="wrap_content"
+                         android:textSize="13sp"
+                         android:textColor="#80FFFFFF"
+                         android:layout_marginTop="2dp"
+                         android:text="How X Player handles local media, vault &amp; downloads" />
 
                 </LinearLayout>
 

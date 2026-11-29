@@ -26,7 +26,10 @@ data class YouTubeVideoQuality(
     val format: String = "MP4",
     val approximateSizeBytes: Long = 0L,
     val streamUrl: String,
-    val formatId: String = ""
+    val formatId: String = "",
+    val hasAudio: Boolean = true,
+    val isExactSize: Boolean = false,
+    val vcodec: String = ""
 )
 
 data class YouTubeAudioQuality(
@@ -35,7 +38,9 @@ data class YouTubeAudioQuality(
     val format: String,
     val approximateSizeBytes: Long = 0L,
     val streamUrl: String,
-    val formatId: String = ""
+    val formatId: String = "",
+    val isExactSize: Boolean = false,
+    val acodec: String = ""
 )
 
 data class YouTubeVideoItem(
