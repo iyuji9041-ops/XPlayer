@@ -48,7 +48,7 @@ object PlaybackProgressStore {
                 editor.putString(KEY_LAST_FOLDER_PATH, folderPath)
             }
             editor.putLong(KEY_LAST_TIME_AT, now)
-            editor.commit()
+            editor.apply()
         }
     }
 
@@ -63,11 +63,11 @@ object PlaybackProgressStore {
             editor.remove(KEY_LAST_PATH)
             editor.remove(KEY_LAST_FOLDER_PATH)
         }
-        editor.commit()
+        editor.apply()
     }
 
     fun clearAll(context: Context) {
-        prefs(context).edit().clear().commit()
+        prefs(context).edit().clear().apply()
     }
 
     fun getSavedPosition(context: Context, path: String?): Long {

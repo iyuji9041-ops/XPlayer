@@ -5,15 +5,19 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -95,6 +99,26 @@ data class RecentDownload(
     val time: Long = System.currentTimeMillis()
 )
 
+private enum class SaveFolderChoice {
+    MEDIA_XPLAYER,
+    DOWNLOADS_XPLAYER,
+    DOWNLOADS_ROOT,
+    CUSTOM_TREE
+}
+
+private data class PendingDownloadRequest(
+    val sourceUrl: String,
+    val directStreamUrl: String,
+    val title: String,
+    val isAudio: Boolean,
+    val targetHeight: Int,
+    val audioFormat: String,
+    val label: String,
+    val formatId: String,
+    val hasAudioInVideoFormat: Boolean,
+    val subtitleToDownload: YouTubeSubtitle?
+)
+
 @Composable
 fun OnlineStreamScreen(
     palette: XPlayerPalette,
@@ -135,6 +159,162 @@ fun OnlineStreamScreen(
 
     var selectedCategory by remember { mutableStateOf("ALL") }
     val recentDownloads = remember { mutableStateListOf<RecentDownload>() }
+    var pendingDownload by remember { mutableStateOf<PendingDownloadRequest?>(null) }
+
+    fun resolvePrimaryTreePath(treeUri: Uri): File? {
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            if (docId.startsWith("primary:")) {
+                val rel = docId.removePrefix("primary:").trimStart('/')
+                if (rel.isEmpty()) Environment.getExternalStorageDirectory()
+                else File(Environment.getExternalStorageDirectory(), rel)
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveFileToChosenFolder(
+        srcFile: File,
+        displayName: String,
+        isAudio: Boolean,
+        folderChoice: SaveFolderChoice,
+        customTreeUri: Uri? = null,
+        subtitleFile: File? = null
+    ): String? {
+        val mime = if (isAudio) {
+            if (displayName.endsWith(".mp3", true)) "audio/mpeg" else "audio/mp4"
+        } else {
+            "video/mp4"
+        }
+
+        // Handle Custom SAF Folder
+        if (folderChoice == SaveFolderChoice.CUSTOM_TREE && customTreeUri != null) {
+            val resolvedDir = resolvePrimaryTreePath(customTreeUri)
+            if (resolvedDir != null && (resolvedDir.exists() || resolvedDir.mkdirs()) && resolvedDir.canWrite()) {
+                val dest = File(resolvedDir, displayName)
+                srcFile.copyTo(dest, overwrite = true)
+                if (subtitleFile != null && subtitleFile.exists()) {
+                    val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                    subtitleFile.copyTo(File(resolvedDir, subName), overwrite = true)
+                }
+                context.getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+                    .edit().putString("custom_download_path", resolvedDir.absolutePath).apply()
+                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
+                return resolvedDir.name.ifBlank { "Custom Folder" }
+            }
+
+            // Fallback to SAF DocumentsContract write
+            return try {
+                val parentDocId = DocumentsContract.getTreeDocumentId(customTreeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(customTreeUri, parentDocId)
+                val createdUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, mime, displayName)
+                if (createdUri != null) {
+                    context.contentResolver.openOutputStream(createdUri)?.use { out ->
+                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                    }
+                    if (subtitleFile != null && subtitleFile.exists()) {
+                        val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                        val subUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, "application/x-subrip", subName)
+                        if (subUri != null) {
+                            context.contentResolver.openOutputStream(subUri)?.use { out ->
+                                subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
+                            }
+                        }
+                    }
+                    "Custom Folder"
+                } else null
+            } catch (e: Exception) {
+                Log.w("OnlineStream", "SAF save error: ${e.message}")
+                null
+            }
+        }
+
+        // Single preset folder — NEVER duplicate to a second folder!
+        val relPath = when (folderChoice) {
+            SaveFolderChoice.MEDIA_XPLAYER -> if (isAudio) "Music/XPlayer" else "Movies/XPlayer"
+            SaveFolderChoice.DOWNLOADS_XPLAYER -> "Download/XPlayer"
+            SaveFolderChoice.DOWNLOADS_ROOT -> "Download"
+            SaveFolderChoice.CUSTOM_TREE -> "Download/XPlayer"
+        }
+
+        return try {
+            val targetDir = when (folderChoice) {
+                SaveFolderChoice.MEDIA_XPLAYER -> File(
+                    Environment.getExternalStoragePublicDirectory(
+                        if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                    ),
+                    "XPlayer"
+                )
+                SaveFolderChoice.DOWNLOADS_XPLAYER -> File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "XPlayer"
+                )
+                SaveFolderChoice.DOWNLOADS_ROOT -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                SaveFolderChoice.CUSTOM_TREE -> File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "XPlayer"
+                )
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+            ) {
+                val collection = when (folderChoice) {
+                    SaveFolderChoice.DOWNLOADS_XPLAYER, SaveFolderChoice.DOWNLOADS_ROOT ->
+                        MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    else -> if (isAudio) {
+                        MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    } else {
+                        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    }
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = context.contentResolver.insert(collection, values)
+                if (uri != null) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                    }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    context.contentResolver.update(uri, values, null, null)
+
+                    if (subtitleFile != null && subtitleFile.exists()) {
+                        val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                        val subValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, subName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, "application/x-subrip")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                        }
+                        context.contentResolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), subValues)?.let { subUri ->
+                            context.contentResolver.openOutputStream(subUri)?.use { out ->
+                                subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
+                            }
+                        }
+                    }
+                    return relPath
+                }
+            }
+
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val dest = File(targetDir, displayName)
+            srcFile.copyTo(dest, overwrite = true)
+            if (subtitleFile != null && subtitleFile.exists()) {
+                val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                subtitleFile.copyTo(File(targetDir, subName), overwrite = true)
+            }
+            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
+            relPath
+        } catch (e: Exception) {
+            Log.w("OnlineStream", "Saving media error: ${e.message}")
+            null
+        }
+    }
 
     fun pasteFromClipboard() {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -198,67 +378,22 @@ fun OnlineStreamScreen(
         }
     }
 
-    fun saveFileToPublicMedia(srcFile: File, displayName: String, isAudio: Boolean, subtitleFile: File? = null): File? {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val collection = if (isAudio) {
-                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                }
-                val mime = if (isAudio) {
-                    if (displayName.endsWith(".mp3", true)) "audio/mpeg" else "audio/mp4"
-                } else {
-                    "video/mp4"
-                }
-
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, if (isAudio) "Music/XPlayer" else "Movies/XPlayer")
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(collection, values)
-                if (uri != null) {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
-                    }
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    context.contentResolver.update(uri, values, null, null)
-                }
-            }
-
-            val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "XPlayer")
-            if (!pubDir.exists()) pubDir.mkdirs()
-            val dest = File(pubDir, displayName)
-            srcFile.copyTo(dest, overwrite = true)
-
-            if (subtitleFile != null && subtitleFile.exists()) {
-                val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                subtitleFile.copyTo(File(pubDir, subName), overwrite = true)
-            }
-
-            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
-            dest
-        } catch (e: Exception) {
-            Log.w("OnlineStream", "Saving media error: ${e.message}")
-            null
-        }
-    }
-
     fun startDownload(
-        sourceUrl: String,
-        directStreamUrl: String,
-        title: String,
-        isAudio: Boolean,
-        targetHeight: Int,
-        audioFormat: String,
-        label: String,
-        formatId: String = "",
-        hasAudioInVideoFormat: Boolean = true,
-        subtitleToDownload: YouTubeSubtitle? = null
+        reqInfo: PendingDownloadRequest,
+        folderChoice: SaveFolderChoice,
+        customTreeUri: Uri? = null
     ) {
+        val sourceUrl = reqInfo.sourceUrl
+        val directStreamUrl = reqInfo.directStreamUrl
+        val title = reqInfo.title
+        val isAudio = reqInfo.isAudio
+        val targetHeight = reqInfo.targetHeight
+        val audioFormat = reqInfo.audioFormat
+        val label = reqInfo.label
+        val formatId = reqInfo.formatId
+        val hasAudioInVideoFormat = reqInfo.hasAudioInVideoFormat
+        val subtitleToDownload = reqInfo.subtitleToDownload
+
         if (isDownloading) {
             Toast.makeText(context, "A download is already running. Please wait.", Toast.LENGTH_SHORT).show()
             return
@@ -433,19 +568,26 @@ fun OnlineStreamScreen(
                 if (mediaFile != null && mediaFile.exists() && mediaFile.length() > 0L) {
                     val actualExt = mediaFile.extension.ifBlank { ext }
                     val finalName = "$sanitizedBase.$actualExt"
-                    val savedFile = saveFileToPublicMedia(mediaFile, finalName, isAudio, subFile)
+                    val savedLocation = saveFileToChosenFolder(
+                        srcFile = mediaFile,
+                        displayName = finalName,
+                        isAudio = isAudio,
+                        folderChoice = folderChoice,
+                        customTreeUri = customTreeUri,
+                        subtitleFile = subFile
+                    )
                     withContext(Dispatchers.Main) {
                         isDownloading = false
                         downloadPercent = 1f
-                        if (savedFile != null) {
+                        if (savedLocation != null) {
                             val subNote = if (subFile != null || (subtitleToDownload != null && !isAudio)) " (with CC)" else ""
                             if (recentDownloads.isNotEmpty()) {
                                 recentDownloads[0] = recentDownloads[0].copy(
-                                    status = "Saved to ${if (isAudio) "Music/XPlayer" else "Movies/XPlayer"}$subNote",
+                                    status = "Saved to $savedLocation$subNote",
                                     isSuccess = true
                                 )
                             }
-                            Toast.makeText(context, "Download complete: $finalName", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, "Saved to $savedLocation: $finalName", Toast.LENGTH_LONG).show()
                         } else {
                             if (recentDownloads.isNotEmpty()) {
                                 recentDownloads[0] = recentDownloads[0].copy(status = "Failed saving to storage")
@@ -475,6 +617,84 @@ fun OnlineStreamScreen(
                 jobDir.deleteRecursively()
             }
         }
+    }
+
+    val customFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        val req = pendingDownload
+        pendingDownload = null
+        if (treeUri != null && req != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            startDownload(req, SaveFolderChoice.CUSTOM_TREE, treeUri)
+        }
+    }
+
+    pendingDownload?.let { req ->
+        AlertDialog(
+            onDismissRequest = { pendingDownload = null },
+            title = { Text("Choose Download Folder") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Where do you want to save '${req.title}'?",
+                        fontSize = 13.sp,
+                        color = palette.textSecondary
+                    )
+                    val choices = listOf(
+                        SaveFolderChoice.MEDIA_XPLAYER to (if (req.isAudio) "Music / XPlayer" else "Movies / XPlayer"),
+                        SaveFolderChoice.DOWNLOADS_XPLAYER to "Download / XPlayer",
+                        SaveFolderChoice.DOWNLOADS_ROOT to "Download (Root Folder)"
+                    )
+                    choices.forEach { (choice, labelText) ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    pendingDownload = null
+                                    startDownload(req, choice)
+                                }
+                        ) {
+                            Text(
+                                text = labelText,
+                                color = palette.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.primaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                customFolderPicker.launch(null)
+                            }
+                    ) {
+                        Text(
+                            text = "Choose Custom Folder...",
+                            color = palette.onPrimaryContainer,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { pendingDownload = null }) { Text("Cancel") }
+            }
+        )
     }
 
     Box(
@@ -1035,7 +1255,7 @@ fun OnlineStreamScreen(
                                                 isAudio = false,
                                                 onPlay = { onPlayStream(vq.streamUrl, item.title) },
                                                 onDownload = {
-                                                    startDownload(
+                                                    pendingDownload = PendingDownloadRequest(
                                                         sourceUrl = item.sourceUrl,
                                                         directStreamUrl = vq.streamUrl,
                                                         title = item.title,
@@ -1064,7 +1284,7 @@ fun OnlineStreamScreen(
                                                 isAudio = true,
                                                 onPlay = { onPlayStream(aq.streamUrl, "${item.title} (Audio)") },
                                                 onDownload = {
-                                                    startDownload(
+                                                    pendingDownload = PendingDownloadRequest(
                                                         sourceUrl = item.sourceUrl,
                                                         directStreamUrl = aq.streamUrl,
                                                         title = item.title,
@@ -1072,7 +1292,9 @@ fun OnlineStreamScreen(
                                                         targetHeight = 0,
                                                         audioFormat = ext,
                                                         label = aq.qualityLabel,
-                                                        formatId = aq.formatId
+                                                        formatId = aq.formatId,
+                                                        hasAudioInVideoFormat = true,
+                                                        subtitleToDownload = null
                                                     )
                                                 }
                                             )

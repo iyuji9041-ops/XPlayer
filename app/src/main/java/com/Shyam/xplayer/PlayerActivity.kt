@@ -38,10 +38,12 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.Shyam.xplayer.audio.AudioPlaybackService
 import com.Shyam.xplayer.audio.ExternalPlaybackController
+import com.Shyam.xplayer.music.MusicPlayerManager
 import com.Shyam.xplayer.util.PlaybackProgressStore
 import com.bumptech.glide.Glide
 import org.videolan.libvlc.LibVLC
@@ -49,10 +51,17 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
 
 data class SideBtn(val id: Int, val iconResId: Int)
 
 class PlayerActivity : AppCompatActivity() {
+
+    companion object {
+        private var activeInstance: WeakReference<PlayerActivity>? = null
+        private val vlcReleaseExecutor = Executors.newSingleThreadExecutor()
+    }
 
     private var libVlc: LibVLC? = null
     private var vlcPlayer: MediaPlayer? = null
@@ -146,6 +155,14 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Ensure no ghost previous PlayerActivity remains playing
+        activeInstance?.get()?.let { old ->
+            if (old !== this && !old.isFinishing && !old.isDestroyed) {
+                old.stopAndFinishSilently()
+            }
+        }
+        activeInstance = WeakReference(this)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -253,7 +270,11 @@ class PlayerActivity : AppCompatActivity() {
             return true
         } else {
             if (isZoomingState.value) {
-                zoomResetHandler.postDelayed({ isZoomingState.value = false }, 200)
+                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    isZoomingState.value = false
+                } else {
+                    zoomResetHandler.postDelayed({ isZoomingState.value = false }, 150)
+                }
             }
             lastTouchX = ev.x
             lastTouchY = ev.y
@@ -914,8 +935,55 @@ class PlayerActivity : AppCompatActivity() {
         vlcPlayer?.rate = speeds[speedIndex]
     }
 
+    private fun stopAndFinishSilently() {
+        saveCurrentProgress()
+        safeDetachViews()
+        val oldPlayer = vlcPlayer
+        val oldVlc = libVlc
+        vlcPlayer = null
+        libVlc = null
+        vlcReleaseExecutor.execute {
+            runCatching {
+                oldPlayer?.stop()
+                oldPlayer?.release()
+                oldVlc?.release()
+            }
+        }
+        finishAndRemoveTask()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        saveCurrentProgress()
+        val newPath = intent.getStringExtra("video_uri")
+        if (!newPath.isNullOrBlank()) {
+            val newAudioOnly = intent.getBooleanExtra("audio_only_start", false)
+            if (newAudioOnly && !isAudioOnly) {
+                enableBackgroundAudioMode()
+            } else if (!newAudioOnly && isAudioOnly) {
+                disableBackgroundAudioMode(silent = true)
+            }
+            loadFolderFiles(newPath)
+            playVideo(newPath)
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        // If user dismissed PiP via the 'X' button, lifecycle moves to CREATED (not RESUMED)
+        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED && !isAudioOnly) {
+            saveCurrentProgress()
+            vlcPlayer?.pause()
+            stopAndFinishSilently()
+        }
+    }
+
     private fun playVideo(path: String, overrideStartTimeMs: Long? = null) {
         try {
+            if (MusicPlayerManager.isPlaying) {
+                MusicPlayerManager.stop(this)
+            }
             saveCurrentProgress()
             currentVideoPath = path
 
@@ -927,7 +995,6 @@ class PlayerActivity : AppCompatActivity() {
             currentTitleState.value = title
             findViewById<TextView>(R.id.tvVideoTitle)?.text = title
 
-            vlcPlayer?.stop()
             val media = if (path.startsWith("content://") || path.startsWith("http")) {
                 Media(libVlc, Uri.parse(path))
             } else {
@@ -1051,10 +1118,16 @@ class PlayerActivity : AppCompatActivity() {
         val path = currentVideoPath ?: return
         val resumeMs = vlcPlayer?.time ?: 0L
         safeDetachViews()
-        runCatching {
-            vlcPlayer?.stop()
-            vlcPlayer?.release()
-            libVlc?.release()
+        val oldPlayer = vlcPlayer
+        val oldVlc = libVlc
+        vlcPlayer = null
+        libVlc = null
+        vlcReleaseExecutor.execute {
+            runCatching {
+                oldPlayer?.stop()
+                oldPlayer?.release()
+                oldVlc?.release()
+            }
         }
         libVlc = LibVLC(this, buildLibVlcArgs())
         vlcPlayer = MediaPlayer(libVlc)
@@ -1122,6 +1195,9 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
         progressHandler.removeCallbacks(progressSaveRunnable)
         saveCurrentProgress()
         if (AudioPlaybackService.isVideoAudioMode) {
@@ -1130,12 +1206,16 @@ class PlayerActivity : AppCompatActivity() {
         sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
         uiHideRunnable?.let { uiHideHandler.removeCallbacks(it) }
         safeDetachViews()
-        try {
-            vlcPlayer?.stop()
-            vlcPlayer?.release()
-            libVlc?.release()
-        } catch (e: Exception) {
-            e.printStackTrace()
+        val oldPlayer = vlcPlayer
+        val oldVlc = libVlc
+        vlcPlayer = null
+        libVlc = null
+        vlcReleaseExecutor.execute {
+            runCatching {
+                oldPlayer?.stop()
+                oldPlayer?.release()
+                oldVlc?.release()
+            }
         }
     }
 

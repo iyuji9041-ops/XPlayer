@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -116,6 +117,8 @@ class MainActivity : ComponentActivity() {
     private var isLoadingMusic by mutableStateOf(false)
     private var paletteState by mutableStateOf<XPlayerPalette?>(null)
     private var showFullMusicSheet by mutableStateOf(false)
+    private var showAllFilesDialog by mutableStateOf(false)
+    private var allFilesPromptShown = false
 
     private var pendingDeleteAction: (() -> Unit)? = null
 
@@ -208,13 +211,62 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 )
+
+                if (showAllFilesDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showAllFilesDialog = false },
+                        title = { Text("All Files Access") },
+                        text = {
+                            Text(
+                                "Allow X Player to access all files on storage so you can delete videos/folders directly, load external subtitles, and save downloads to any folder."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showAllFilesDialog = false
+                                openAllFilesAccessSettings()
+                            }) { Text("Allow Access") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showAllFilesDialog = false }) { Text("Later") }
+                        }
+                    )
+                }
             }
         }
 
         if (checkPermissions()) {
             loadAllTabs()
+            checkAllFilesAccess()
         } else {
             requestPermissions()
+        }
+    }
+
+    private fun checkAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !Environment.isExternalStorageManager() &&
+            !allFilesPromptShown
+        ) {
+            allFilesPromptShown = true
+            showAllFilesDialog = true
+        }
+    }
+
+    private fun openAllFilesAccessSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Exception) {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            }
         }
     }
 
@@ -373,13 +425,16 @@ class MainActivity : ComponentActivity() {
     private fun loadDownloads() {
         isLoadingDownloads = downloadsState.isEmpty()
         CoroutineScope(Dispatchers.IO).launch {
-            val candidateDirs = listOf(
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "XPlayer"),
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "XPlayer"),
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "XPlayer"),
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NovaGet"),
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "NovaGet")
-            )
+            val customPath = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+                .getString("custom_download_path", null)
+            val candidateDirs = buildList {
+                if (!customPath.isNullOrBlank()) add(File(customPath))
+                add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "XPlayer"))
+                add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "XPlayer"))
+                add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "XPlayer"))
+                add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NovaGet"))
+                add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "NovaGet"))
+            }
             val videoExtensions = setOf("mp4", "mkv", "webm", "avi", "mov")
             val audioExtensions = setOf("mp3", "m4a", "opus", "aac", "wav")
             val seenPaths = HashSet<String>()
@@ -508,6 +563,7 @@ class MainActivity : ComponentActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             loadAllTabs()
+            checkAllFilesAccess()
         }
     }
 }
@@ -1058,9 +1114,10 @@ private fun FolderCard(
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
                     Icon(
-                        painter = painterResource(android.R.drawable.ic_menu_more),
+                        imageVector = NovaIcons.MoreVert,
                         contentDescription = "Folder Options",
-                        tint = palette.textSecondary
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 DropdownMenu(
@@ -1197,9 +1254,10 @@ private fun DownloadsTabContent(
                     Box {
                         IconButton(onClick = { menuExpanded = true }) {
                             Icon(
-                                painter = painterResource(android.R.drawable.ic_menu_more),
+                                imageVector = NovaIcons.MoreVert,
                                 contentDescription = "Options",
-                                tint = palette.textSecondary
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                         DropdownMenu(

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.util.LruCache
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.TextWatcher
@@ -419,52 +420,55 @@ class VideosListActivity : AppCompatActivity() {
     }
 
     private fun loadVideos(folderId: String) {
-        allVideosList.clear()
-        filteredVideosList.clear()
+        CoroutineScope(Dispatchers.IO).launch {
+            val loaded = ArrayList<VideoFile>()
+            val projection = arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.DATA,
+                MediaStore.Video.Media.DURATION
+            )
+            val selection = "${MediaStore.Video.Media.BUCKET_ID} = ?"
+            val selectionArgs = arrayOf(folderId)
+            val uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
 
-        val projection = arrayOf(
-            MediaStore.Video.Media._ID,
-            MediaStore.Video.Media.DISPLAY_NAME,
-            MediaStore.Video.Media.DATA,
-            MediaStore.Video.Media.DURATION
-        )
-        val selection = "${MediaStore.Video.Media.BUCKET_ID} = ?"
-        val selectionArgs = arrayOf(folderId)
-        val uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            contentResolver.query(uri, projection, selection, selectionArgs, MediaStore.Video.Media.DATE_ADDED + " DESC")?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
+                val durationCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
 
-        contentResolver.query(uri, projection, selection, selectionArgs, MediaStore.Video.Media.DATE_ADDED + " DESC")?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
-            val durationCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
-
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idCol)
-                val name = cursor.getString(nameCol) ?: "Video"
-                val path = cursor.getString(dataCol) ?: ""
-                val dur = if (durationCol != -1) cursor.getLong(durationCol) else 0L
-                if (path.isNotEmpty() && File(path).exists()) {
-                    allVideosList.add(VideoFile(id, name, path, dur))
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: "Video"
+                    val path = cursor.getString(dataCol) ?: ""
+                    val dur = if (durationCol != -1) cursor.getLong(durationCol) else 0L
+                    if (path.isNotEmpty() && File(path).exists()) {
+                        loaded.add(VideoFile(id, name, path, dur))
+                    }
                 }
             }
+
+            val lastPath = PlaybackProgressStore.getLastUnfinishedPath(this@VideosListActivity)
+            loaded.sortWith(
+                compareByDescending<VideoFile> { it.path == lastPath }
+                    .thenByDescending { PlaybackProgressStore.getUnfinishedInfo(this@VideosListActivity, it.path, it.durationMs) != null }
+            )
+
+            withContext(Dispatchers.Main) {
+                allVideosList.clear()
+                allVideosList.addAll(loaded)
+                filteredVideosList.clear()
+                val currentQuery = etSearchQuery.text?.toString()?.trim()?.lowercase().orEmpty()
+                if (currentQuery.isEmpty()) {
+                    filteredVideosList.addAll(allVideosList)
+                } else {
+                    filteredVideosList.addAll(allVideosList.filter { it.name.lowercase().contains(currentQuery) })
+                }
+                tvVideoCount.text = if (allVideosList.size == 1) "1 video" else "${allVideosList.size} videos"
+                videoAdapter.notifyDataSetChanged()
+            }
         }
-
-        // Keep most recent unfinished video visible & easy to spot
-        val lastPath = PlaybackProgressStore.getLastUnfinishedPath(this)
-        allVideosList.sortWith(
-            compareByDescending<VideoFile> { it.path == lastPath }
-                .thenByDescending { PlaybackProgressStore.getUnfinishedInfo(this, it.path, it.durationMs) != null }
-        )
-
-        val currentQuery = etSearchQuery.text?.toString()?.trim()?.lowercase().orEmpty()
-        if (currentQuery.isEmpty()) {
-            filteredVideosList.addAll(allVideosList)
-        } else {
-            filteredVideosList.addAll(allVideosList.filter { it.name.lowercase().contains(currentQuery) })
-        }
-
-        tvVideoCount.text = if (allVideosList.size == 1) "1 video" else "${allVideosList.size} videos"
-        videoAdapter.notifyDataSetChanged()
     }
 }
 
@@ -476,6 +480,11 @@ class VideoAdapter(
     private val onItemLongClick: (VideoFile) -> Unit,
     private val onOptionsClick: (View, VideoFile) -> Unit
 ) : RecyclerView.Adapter<VideoAdapter.VideoViewHolder>() {
+
+    companion object {
+        private val thumbCache = object : LruCache<String, Bitmap>(40) {}
+        private val thumbDispatcher = Dispatchers.IO.limitedParallelism(2)
+    }
 
     class VideoViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val root: View = view.findViewById(R.id.videoItemRoot)
@@ -559,35 +568,42 @@ class VideoAdapter(
             holder.tvDuration.visibility = View.GONE
         }
 
+        holder.imgThumbnail.tag = video.path
         holder.imgThumbnail.setImageResource(android.R.color.darker_gray)
 
         if (fileExt == "MKV" || fileExt == "HEVC") {
-            CoroutineScope(Dispatchers.IO).launch {
-                var bitmap: Bitmap? = null
-                var durMs = video.durationMs
-                try {
-                    val mmr = FFmpegMediaMetadataRetriever()
-                    mmr.setDataSource(video.path)
-                    val durStr = mmr.extractMetadata(FFmpegMediaMetadataRetriever.METADATA_KEY_DURATION)
-                    val extracted = durStr?.toLongOrNull() ?: 0L
-                    if (extracted > 0L) durMs = extracted
-                    bitmap = mmr.getFrameAtTime(2_000_000, FFmpegMediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    mmr.release()
-                } catch (_: Exception) {
-                }
-                withContext(Dispatchers.Main) {
-                    video.durationMs = durMs
-                    if (durMs > 0L) {
-                        holder.tvDuration.text = PlaybackProgressStore.formatDuration(durMs)
-                        holder.tvDuration.visibility = View.VISIBLE
+            val cachedBitmap = thumbCache.get(video.path)
+            if (cachedBitmap != null) {
+                holder.imgThumbnail.setImageBitmap(cachedBitmap)
+            } else {
+                CoroutineScope(thumbDispatcher).launch {
+                    var bitmap: Bitmap? = null
+                    var durMs = video.durationMs
+                    try {
+                        val mmr = FFmpegMediaMetadataRetriever()
+                        mmr.setDataSource(video.path)
+                        val durStr = mmr.extractMetadata(FFmpegMediaMetadataRetriever.METADATA_KEY_DURATION)
+                        val extracted = durStr?.toLongOrNull() ?: 0L
+                        if (extracted > 0L) durMs = extracted
+                        bitmap = mmr.getFrameAtTime(2_000_000, FFmpegMediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        mmr.release()
+                    } catch (_: Exception) {
                     }
                     if (bitmap != null) {
-                        Glide.with(context.applicationContext)
-                            .load(bitmap)
-                            .override(320, 180)
-                            .into(holder.imgThumbnail)
-                    } else {
-                        holder.imgThumbnail.setImageResource(android.R.drawable.ic_media_play)
+                        thumbCache.put(video.path, bitmap)
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (holder.imgThumbnail.tag != video.path) return@withContext
+                        video.durationMs = durMs
+                        if (durMs > 0L) {
+                            holder.tvDuration.text = PlaybackProgressStore.formatDuration(durMs)
+                            holder.tvDuration.visibility = View.VISIBLE
+                        }
+                        if (bitmap != null) {
+                            holder.imgThumbnail.setImageBitmap(bitmap)
+                        } else {
+                            holder.imgThumbnail.setImageResource(android.R.drawable.ic_media_play)
+                        }
                     }
                 }
             }

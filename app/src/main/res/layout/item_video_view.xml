@@ -130,7 +130,7 @@
         android:background="?attr/selectableItemBackgroundBorderless"
         android:padding="8dp"
         android:scaleType="fitCenter"
-        android:src="@android:drawable/ic_menu_more"
+        android:src="@drawable/ic_more_vert"
         app:tint="#80FFFFFF" />
 
 </LinearLayout>
