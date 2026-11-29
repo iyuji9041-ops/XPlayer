@@ -46,6 +46,10 @@ import com.Shyam.xplayer.audio.ExternalPlaybackController
 import com.Shyam.xplayer.music.MusicPlayerManager
 import com.Shyam.xplayer.util.PlaybackProgressStore
 import com.bumptech.glide.Glide
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -900,39 +904,56 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadFolderFiles(currentPath: String) {
-        try {
-            var file = File(currentPath)
-            if (!file.exists()) {
-                val uri = Uri.parse(currentPath)
-                if (uri.path != null) file = File(uri.path!!)
-            }
+    private fun loadFolderFilesAsync(currentPath: String) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                var file = File(currentPath)
+                if (!file.exists()) {
+                    val uri = Uri.parse(currentPath)
+                    if (uri.path != null) file = File(uri.path!!)
+                }
 
-            val parent = file.parentFile
-            if (parent != null && parent.isDirectory) {
-                val videos = parent.listFiles { f ->
-                    f.isFile && f.name.matches(Regex(".*\\.(mp4|mkv|avi|webm|mov)$", RegexOption.IGNORE_CASE))
-                }?.sortedBy { it.name } ?: emptyList()
+                val parent = file.parentFile
+                if (parent != null && parent.isDirectory) {
+                    val videos = parent.listFiles { f ->
+                        f.isFile && f.name.matches(Regex(".*\\.(mp4|mkv|avi|webm|mov)$", RegexOption.IGNORE_CASE))
+                    }?.sortedBy { it.name } ?: emptyList()
 
-                playlistFiles = videos
-                currentFileIndex = playlistFiles.indexOfFirst { it.absolutePath == file.absolutePath }.coerceAtLeast(0)
+                    val idx = videos.indexOfFirst { it.absolutePath == file.absolutePath }.coerceAtLeast(0)
+                    withContext(Dispatchers.Main) {
+                        playlistFiles = videos
+                        currentFileIndex = idx
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 
-    private fun applyLiveAudioSettings() {
+    private fun applyLiveAudioSettings(forceReset: Boolean = false) {
+        val player = vlcPlayer ?: return
         val sharedPrefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
         val audioBoost = sharedPrefs.getBoolean("audio_boost", false)
-        vlcPlayer?.volume = if (audioBoost) 200 else 100
+        if (audioBoost) {
+            if (player.volume != 200) player.volume = 200
+        } else if (forceReset && player.volume != 100) {
+            player.volume = 100
+        }
 
         val audioDelayMs = sharedPrefs.getLong("audio_delay_ms", 0L)
-        vlcPlayer?.setAudioDelay(audioDelayMs * 1000L)
+        if (audioDelayMs != 0L) {
+            player.setAudioDelay(audioDelayMs * 1000L)
+        } else if (forceReset && player.audioDelay != 0L) {
+            player.setAudioDelay(0L)
+        }
 
         val speedIndex = sharedPrefs.getInt("default_speed_index", 2).coerceIn(0, 5)
         val speeds = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        vlcPlayer?.rate = speeds[speedIndex]
+        val targetRate = speeds[speedIndex]
+        if (targetRate != 1.0f || forceReset) {
+            if (player.rate != targetRate) player.rate = targetRate
+        }
     }
 
     private fun stopAndFinishSilently() {
@@ -964,8 +985,8 @@ class PlayerActivity : AppCompatActivity() {
             } else if (!newAudioOnly && isAudioOnly) {
                 disableBackgroundAudioMode(silent = true)
             }
-            loadFolderFiles(newPath)
             playVideo(newPath)
+            loadFolderFilesAsync(newPath)
         }
     }
 
@@ -1038,25 +1059,19 @@ class PlayerActivity : AppCompatActivity() {
         val sharedPrefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
         val subSizeIdx = sharedPrefs.getInt("subtitle_size", 1).coerceIn(0, 3)
         appliedSubtitleSizeIndex = subSizeIdx
-        val subScale = when (subSizeIdx) {
-            0 -> "75"
-            1 -> "100"
-            2 -> "135"
-            else -> "175"
-        }
-        val relFontSize = when (subSizeIdx) {
-            0 -> "22"
-            1 -> "18"
-            2 -> "14"
-            else -> "11"
-        }
 
         return ArrayList<String>().apply {
             add("--vout=android-display")
             add("--drop-late-frames")
             add("--skip-frames")
-            add("--sub-text-scale=$subScale")
-            add("--freetype-rel-fontsize=$relFontSize")
+            if (subSizeIdx != 1) {
+                val relFontSize = when (subSizeIdx) {
+                    0 -> "22"
+                    2 -> "14"
+                    else -> "11"
+                }
+                add("--freetype-rel-fontsize=$relFontSize")
+            }
         }
     }
 
@@ -1065,7 +1080,7 @@ class PlayerActivity : AppCompatActivity() {
             when (event.type) {
                 MediaPlayer.Event.Playing -> {
                     runOnUiThread {
-                        applyLiveAudioSettings()
+                        applyLiveAudioSettings(forceReset = false)
                         if (isAudioOnly) {
                             AudioPlaybackService.notifyStateChanged(this)
                         }
@@ -1093,6 +1108,11 @@ class PlayerActivity : AppCompatActivity() {
                         runOnUiThread { playVideo(playlistFiles[currentFileIndex].absolutePath) }
                     }
                 }
+                MediaPlayer.Event.EncounteredError -> {
+                    runOnUiThread {
+                        Toast.makeText(this, "Playback error. Try switching HW/SW decoder in Settings.", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
     }
@@ -1106,8 +1126,8 @@ class PlayerActivity : AppCompatActivity() {
 
             val videoPath = intent.getStringExtra("video_uri")
             if (videoPath != null) {
-                loadFolderFiles(videoPath)
                 playVideo(videoPath)
+                loadFolderFilesAsync(videoPath)
             }
         } catch (e: Exception) {
             Toast.makeText(this, "Engine Load Error: ${e.message}", Toast.LENGTH_LONG).show()
@@ -1172,7 +1192,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!isAudioOnly) {
             safeAttachViews()
         }
-        applyLiveAudioSettings()
+        applyLiveAudioSettings(forceReset = true)
     }
 
     override fun onPause() {

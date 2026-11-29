@@ -73,6 +73,7 @@ class VideosListActivity : AppCompatActivity() {
     private lateinit var rootLayout: View
 
     private var isSelectionMode = false
+    private var hasLoadedOnce = false
     private var folderId: String? = null
     private var folderName: String = "Videos"
 
@@ -167,15 +168,25 @@ class VideosListActivity : AppCompatActivity() {
         setupSelectionActions()
 
         if (folderId != null) {
+            hasLoadedOnce = true
             loadVideos(folderId!!)
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        VideoAdapter.cancelPendingThumbnails()
     }
 
     override fun onResume() {
         super.onResume()
         applyThemePalette()
         if (folderId != null) {
-            loadVideos(folderId!!)
+            if (!hasLoadedOnce) {
+                hasLoadedOnce = true
+            } else {
+                loadVideos(folderId!!)
+            }
         } else {
             videoAdapter.notifyDataSetChanged()
         }
@@ -484,6 +495,14 @@ class VideoAdapter(
     companion object {
         private val thumbCache = object : LruCache<String, Bitmap>(40) {}
         private val thumbDispatcher = Dispatchers.IO.limitedParallelism(2)
+        private var thumbScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + thumbDispatcher)
+
+        fun cancelPendingThumbnails() {
+            thumbScope.coroutineContext[kotlinx.coroutines.Job]?.let { job ->
+                job.cancel()
+            }
+            thumbScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + thumbDispatcher)
+        }
     }
 
     class VideoViewHolder(view: View) : RecyclerView.ViewHolder(view) {
@@ -576,7 +595,7 @@ class VideoAdapter(
             if (cachedBitmap != null) {
                 holder.imgThumbnail.setImageBitmap(cachedBitmap)
             } else {
-                CoroutineScope(thumbDispatcher).launch {
+                thumbScope.launch {
                     var bitmap: Bitmap? = null
                     var durMs = video.durationMs
                     try {
