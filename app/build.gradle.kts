@@ -7,7 +7,11 @@ plugins {
 
 android {
     namespace = "com.Shyam.xplayer"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "com.Shyam.xplayer"

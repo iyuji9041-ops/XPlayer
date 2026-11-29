@@ -428,15 +428,17 @@ fun OnlineStreamScreen(
                     }
                 }
 
-                if (downloadedMediaFile != null && downloadedMediaFile.exists() && downloadedMediaFile.length() > 0L) {
-                    val actualExt = downloadedMediaFile.extension.ifBlank { ext }
+                val mediaFile = downloadedMediaFile
+                val subFile = downloadedSubFile
+                if (mediaFile != null && mediaFile.exists() && mediaFile.length() > 0L) {
+                    val actualExt = mediaFile.extension.ifBlank { ext }
                     val finalName = "$sanitizedBase.$actualExt"
-                    val savedFile = saveFileToPublicMedia(downloadedMediaFile, finalName, isAudio, downloadedSubFile)
+                    val savedFile = saveFileToPublicMedia(mediaFile, finalName, isAudio, subFile)
                     withContext(Dispatchers.Main) {
                         isDownloading = false
                         downloadPercent = 1f
                         if (savedFile != null) {
-                            val subNote = if (downloadedSubFile != null || (subtitleToDownload != null && !isAudio)) " (with CC)" else ""
+                            val subNote = if (subFile != null || (subtitleToDownload != null && !isAudio)) " (with CC)" else ""
                             if (recentDownloads.isNotEmpty()) {
                                 recentDownloads[0] = recentDownloads[0].copy(
                                     status = "Saved to ${if (isAudio) "Music/XPlayer" else "Movies/XPlayer"}$subNote",
