@@ -62,6 +62,7 @@ import com.Shyam.xplayer.util.MediaDeleteHelper
 import com.Shyam.xplayer.util.NovaIcons
 import com.Shyam.xplayer.util.PlaybackProgressStore
 import com.Shyam.xplayer.util.ThemeManager
+import com.Shyam.xplayer.util.UnfinishedVideoInfo
 import com.Shyam.xplayer.util.XPlayerPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,7 +104,7 @@ private val MAIN_DOCK_TABS = buildList {
     if (BuildConfig.HAS_DOWNLOADER) {
         add(MainDockTab(DockTabId.DOWNLOADS, "Downloads", "Downloads", R.drawable.ic_nav_download))
     }
-    add(MainDockTab(DockTabId.MUSIC, "Music", "Music Player", R.drawable.ic_music))
+    add(MainDockTab(DockTabId.MUSIC, "Music", "Audio Library", R.drawable.ic_music))
 }
 
 class MainActivity : ComponentActivity() {
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
     private val foldersState = mutableStateListOf<VideoFolder>()
     private val downloadsState = mutableStateListOf<DownloadedMediaItem>()
     private val musicState = mutableStateListOf<MusicTrack>()
+    private var continueWatchingState by mutableStateOf<UnfinishedVideoInfo?>(null)
 
     private var isLoadingFolders by mutableStateOf(false)
     private var isLoadingDownloads by mutableStateOf(false)
@@ -152,11 +154,20 @@ class MainActivity : ComponentActivity() {
                     folders = foldersState,
                     downloads = downloadsState,
                     musicTracks = musicState,
+                    continueWatching = continueWatchingState,
                     isLoadingFolders = isLoadingFolders,
                     isLoadingDownloads = isLoadingDownloads,
                     isLoadingMusic = isLoadingMusic,
                     showFullMusicSheet = showFullMusicSheet,
                     onShowFullMusicSheet = { showFullMusicSheet = it },
+                    onResumeVideo = { info ->
+                        startActivity(
+                            Intent(this, PlayerActivity::class.java).apply {
+                                putExtra("video_uri", info.path)
+                                putExtra("video_title", info.fileName)
+                            }
+                        )
+                    },
                     onOpenFolder = { folder ->
                         startActivity(
                             Intent(this, VideosListActivity::class.java).apply {
@@ -215,20 +226,47 @@ class MainActivity : ComponentActivity() {
                 if (showAllFilesDialog) {
                     AlertDialog(
                         onDismissRequest = { showAllFilesDialog = false },
-                        title = { Text("All Files Access") },
+                        containerColor = palette.surface,
+                        shape = RoundedCornerShape(28.dp),
+                        title = { Text("All Files Access", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
                         text = {
                             Text(
-                                "Allow X Player to access all files on storage so you can delete videos/folders directly, load external subtitles, and save downloads to any folder."
+                                "Allow X Player to access all files on storage so you can delete videos/folders directly, load external subtitles, and save downloads to any folder.",
+                                color = palette.textSecondary
                             )
                         },
                         confirmButton = {
-                            TextButton(onClick = {
-                                showAllFilesDialog = false
-                                openAllFilesAccessSettings()
-                            }) { Text("Allow Access") }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = palette.accent,
+                                modifier = Modifier.clickable {
+                                    showAllFilesDialog = false
+                                    openAllFilesAccessSettings()
+                                }
+                            ) {
+                                Text(
+                                    "Allow Access",
+                                    color = palette.onAccent,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                                )
+                            }
                         },
                         dismissButton = {
-                            TextButton(onClick = { showAllFilesDialog = false }) { Text("Later") }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = palette.surfaceContainerHigh,
+                                modifier = Modifier.clickable { showAllFilesDialog = false }
+                            ) {
+                                Text(
+                                    "Later",
+                                    color = palette.textSecondary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                                )
+                            }
                         }
                     )
                 }
@@ -306,6 +344,7 @@ class MainActivity : ComponentActivity() {
             val excludedFolders = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
                 .getStringSet("excluded_folders", emptySet()) ?: emptySet()
             val lastUnfinishedPath = PlaybackProgressStore.getLastUnfinishedPath(this@MainActivity)
+            var latestResumeInfo: UnfinishedVideoInfo? = null
 
             val projection = arrayOf(
                 MediaStore.Video.Media.BUCKET_ID,
@@ -361,6 +400,9 @@ class MainActivity : ComponentActivity() {
                             }
                             if (path == lastUnfinishedPath) {
                                 folder.isMostRecentUnfinished = true
+                                latestResumeInfo = unfinished
+                            } else if (latestResumeInfo == null) {
+                                latestResumeInfo = unfinished
                             }
                         }
                     }
@@ -373,6 +415,7 @@ class MainActivity : ComponentActivity() {
             )
 
             withContext(Dispatchers.Main) {
+                continueWatchingState = latestResumeInfo
                 foldersState.clear()
                 foldersState.addAll(sortedFolders)
                 isLoadingFolders = false
@@ -574,11 +617,13 @@ private fun XPlayerMainScreen(
     folders: List<VideoFolder>,
     downloads: List<DownloadedMediaItem>,
     musicTracks: List<MusicTrack>,
+    continueWatching: UnfinishedVideoInfo?,
     isLoadingFolders: Boolean,
     isLoadingDownloads: Boolean,
     isLoadingMusic: Boolean,
     showFullMusicSheet: Boolean,
     onShowFullMusicSheet: (Boolean) -> Unit,
+    onResumeVideo: (UnfinishedVideoInfo) -> Unit,
     onOpenFolder: (VideoFolder) -> Unit,
     onExcludeFolder: (VideoFolder) -> Unit,
     onDeleteFolder: (VideoFolder) -> Unit,
@@ -614,7 +659,13 @@ private fun XPlayerMainScreen(
     }
 
     val activeTab = MAIN_DOCK_TABS[pagerState.currentPage]
-    val bottomDockReservedPadding = if (currentTrack != null) 168.dp else 96.dp
+    val totalVideosCount = remember(folders.size, folders.toList()) { folders.sumOf { it.videoCount } }
+    val headerBadgeText = when (activeTab.id) {
+        DockTabId.VIDEOS -> if (totalVideosCount == 1) "1 video" else "$totalVideosCount videos"
+        DockTabId.DOWNLOADS -> if (downloads.size == 1) "1 file" else "${downloads.size} files"
+        DockTabId.MUSIC -> if (musicTracks.size == 1) "1 track" else "${musicTracks.size} tracks"
+    }
+    val bottomDockReservedPadding = if (currentTrack != null) 172.dp else 98.dp
 
     Scaffold(
         containerColor = palette.background,
@@ -626,23 +677,46 @@ private fun XPlayerMainScreen(
                 .padding(innerPadding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top Header
+                // Top Header matching Material 3 Pill Prototype
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = activeTab.title,
-                        color = palette.textPrimary,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = activeTab.title,
+                            color = palette.textPrimary,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = palette.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, palette.outlineVariant)
+                        ) {
+                            Text(
+                                text = headerBadgeText,
+                                color = palette.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
 
                     HeaderCircleButton(
                         palette = palette,
+                        highlighted = isSearchVisible,
                         onClick = {
                             isSearchVisible = !isSearchVisible
                             if (!isSearchVisible) searchQuery = ""
@@ -651,37 +725,37 @@ private fun XPlayerMainScreen(
                         Icon(
                             imageVector = NovaIcons.Search,
                             contentDescription = "Search",
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(19.dp)
+                            tint = if (isSearchVisible) palette.onAccent else palette.textPrimary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
                     if (BuildConfig.HAS_DOWNLOADER) {
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
 
                         HeaderCircleButton(palette = palette, onClick = onOpenDownloader) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_link),
                                 contentDescription = "Stream & Download",
                                 tint = palette.textPrimary,
-                                modifier = Modifier.size(19.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
 
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
 
                     HeaderCircleButton(palette = palette, onClick = onOpenSettings) {
                         Icon(
                             painter = painterResource(R.drawable.ic_settings_gear),
                             contentDescription = "Settings",
                             tint = palette.textPrimary,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
 
-                // Expandable Search Bar
+                // Expandable Full-Pill Search Bar
                 AnimatedVisibility(
                     visible = isSearchVisible,
                     enter = fadeIn(),
@@ -691,45 +765,53 @@ private fun XPlayerMainScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.surfaceContainerHigh)
-                            .border(1.dp, palette.outlineVariant, RoundedCornerShape(16.dp))
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(palette.card)
+                            .border(1.dp, palette.borderStrong, RoundedCornerShape(50))
+                            .padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = NovaIcons.Search,
                             contentDescription = null,
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(18.dp)
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Box(modifier = Modifier.weight(1f)) {
                             if (searchQuery.isEmpty()) {
                                 Text(
                                     text = "Search ${activeTab.label.lowercase()}...",
                                     color = palette.textSecondary,
-                                    fontSize = 14.sp
+                                    fontSize = 13.sp
                                 )
                             }
                             BasicTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
                                 singleLine = true,
-                                textStyle = TextStyle(color = palette.textPrimary, fontSize = 14.sp),
+                                textStyle = TextStyle(color = palette.textPrimary, fontSize = 13.sp),
                                 cursorBrush = SolidColor(palette.accent),
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
                         if (searchQuery.isNotEmpty()) {
-                            Icon(
-                                imageVector = NovaIcons.Close,
-                                contentDescription = "Clear",
-                                tint = palette.textSecondary,
+                            Box(
                                 modifier = Modifier
-                                    .size(18.dp)
-                                    .clickable { searchQuery = "" }
-                            )
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.activePill)
+                                    .clickable { searchQuery = "" },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = NovaIcons.Close,
+                                    contentDescription = "Clear",
+                                    tint = palette.textSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -749,8 +831,10 @@ private fun XPlayerMainScreen(
                             FoldersTabContent(
                                 palette = palette,
                                 folders = filtered,
+                                continueWatching = if (q.isEmpty()) continueWatching else null,
                                 isLoading = isLoadingFolders,
                                 bottomPadding = bottomDockReservedPadding,
+                                onResumeVideo = onResumeVideo,
                                 onOpenFolder = onOpenFolder,
                                 onExcludeFolder = onExcludeFolder,
                                 onRequestDeleteFolder = { pendingFolderDeleteConfirm = it },
@@ -791,7 +875,7 @@ private fun XPlayerMainScreen(
                 }
             }
 
-            // Bottom area: Mini Music Player + Multitask-Launcher style FloatingBottomDock
+            // Bottom area: Mini Music Player + Prototype FloatingBottomDock
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -832,17 +916,48 @@ private fun XPlayerMainScreen(
     pendingFolderDeleteConfirm?.let { folder ->
         AlertDialog(
             onDismissRequest = { pendingFolderDeleteConfirm = null },
-            title = { Text("Delete Folder '${folder.name}'?") },
-            text = { Text("This will delete all ${folder.videoCount} videos in this folder from your device storage.") },
+            containerColor = palette.surface,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Delete Folder '${folder.name}'?", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "This will delete all ${folder.videoCount} videos in this folder from your device storage.",
+                    color = palette.textSecondary
+                )
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    val target = folder
-                    pendingFolderDeleteConfirm = null
-                    onDeleteFolder(target)
-                }) { Text("Delete", color = Color(0xFFEF4444)) }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.coral,
+                    modifier = Modifier.clickable {
+                        val target = folder
+                        pendingFolderDeleteConfirm = null
+                        onDeleteFolder(target)
+                    }
+                ) {
+                    Text(
+                        "Delete",
+                        color = Color(0xFF1A0B0D),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { pendingFolderDeleteConfirm = null }) { Text("Cancel") }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.surfaceContainerHigh,
+                    modifier = Modifier.clickable { pendingFolderDeleteConfirm = null }
+                ) {
+                    Text(
+                        "Cancel",
+                        color = palette.textSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    )
+                }
             }
         )
     }
@@ -850,17 +965,43 @@ private fun XPlayerMainScreen(
     pendingDownloadDeleteConfirm?.let { item ->
         AlertDialog(
             onDismissRequest = { pendingDownloadDeleteConfirm = null },
-            title = { Text("Delete File?") },
-            text = { Text("Delete '${item.name}' from device storage?") },
+            containerColor = palette.surface,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Delete File?", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+            text = { Text("Delete '${item.name}' from device storage?", color = palette.textSecondary) },
             confirmButton = {
-                TextButton(onClick = {
-                    val target = item
-                    pendingDownloadDeleteConfirm = null
-                    onDeleteDownload(target)
-                }) { Text("Delete", color = Color(0xFFEF4444)) }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.coral,
+                    modifier = Modifier.clickable {
+                        val target = item
+                        pendingDownloadDeleteConfirm = null
+                        onDeleteDownload(target)
+                    }
+                ) {
+                    Text(
+                        "Delete",
+                        color = Color(0xFF1A0B0D),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDownloadDeleteConfirm = null }) { Text("Cancel") }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.surfaceContainerHigh,
+                    modifier = Modifier.clickable { pendingDownloadDeleteConfirm = null }
+                ) {
+                    Text(
+                        "Cancel",
+                        color = palette.textSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    )
+                }
             }
         )
     }
@@ -869,13 +1010,14 @@ private fun XPlayerMainScreen(
 @Composable
 private fun HeaderCircleButton(
     palette: XPlayerPalette,
+    highlighted: Boolean = false,
     onClick: () -> Unit,
     content: @Composable () -> Unit
 ) {
     Surface(
         shape = CircleShape,
-        color = palette.surfaceContainerHigh,
-        border = BorderStroke(1.dp, palette.outlineVariant.copy(alpha = 0.6f)),
+        color = if (highlighted) palette.accent else palette.surfaceContainerHigh,
+        border = BorderStroke(1.dp, if (highlighted) palette.accent else palette.outlineVariant),
         modifier = Modifier
             .size(40.dp)
             .clip(CircleShape)
@@ -893,13 +1035,13 @@ private fun FloatingBottomDock(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        shape = RoundedCornerShape(32.dp),
-        color = palette.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        shadowElevation = 8.dp,
+        shape = RoundedCornerShape(50),
+        color = palette.surfaceContainerHigh.copy(alpha = 0.96f),
+        tonalElevation = 8.dp,
+        shadowElevation = 14.dp,
         border = BorderStroke(
             width = 1.dp,
-            color = palette.outlineVariant.copy(alpha = 0.6f)
+            color = palette.borderStrong
         ),
         modifier = modifier
     ) {
@@ -910,14 +1052,15 @@ private fun FloatingBottomDock(
         ) {
             MAIN_DOCK_TABS.forEachIndexed { index, tab ->
                 val selected = selectedIndex == index
-                val pillColor = if (selected) palette.primaryContainer else Color.Transparent
-                val contentColor = if (selected) palette.onPrimaryContainer else palette.textSecondary
+                val pillColor = if (selected) palette.activePill else Color.Transparent
+                val contentColor = if (selected) palette.accent else palette.textSecondary
 
                 Surface(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(50),
                     color = pillColor,
+                    border = if (selected) BorderStroke(1.dp, palette.borderStrong) else null,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(50))
                         .clickable { onSelect(index) }
                 ) {
                     Row(
@@ -929,13 +1072,13 @@ private fun FloatingBottomDock(
                             painter = painterResource(tab.iconRes),
                             contentDescription = tab.label,
                             tint = contentColor,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = tab.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                             color = contentColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -948,11 +1091,128 @@ private fun FloatingBottomDock(
 }
 
 @Composable
+private fun ContinueWatchingCapsule(
+    palette: XPlayerPalette,
+    info: UnfinishedVideoInfo,
+    onClick: () -> Unit
+) {
+    val fraction = if (info.durationMs > 0L) {
+        (info.positionMs.toFloat() / info.durationMs.toFloat()).coerceIn(0.04f, 0.98f)
+    } else {
+        0.35f
+    }
+    val timeLabel = if (info.durationMs > 0L) {
+        "${PlaybackProgressStore.formatDuration(info.positionMs)} / ${PlaybackProgressStore.formatDuration(info.durationMs)}"
+    } else {
+        PlaybackProgressStore.formatDuration(info.positionMs)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = palette.cardHighlight,
+        border = BorderStroke(1.dp, palette.borderStrong),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(50))
+            .clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(palette.activePill)
+                    .border(1.dp, palette.borderStrong, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_nav_home),
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "CONTINUE WATCHING",
+                        color = palette.accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    )
+                    Text(
+                        text = timeLabel,
+                        color = palette.textSecondary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    text = info.fileName,
+                    color = palette.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 5.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(palette.activePill)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(fraction)
+                            .clip(RoundedCornerShape(50))
+                            .background(palette.accent)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(palette.accent),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = NovaIcons.PlayArrow,
+                    contentDescription = "Resume",
+                    tint = palette.onAccent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun FoldersTabContent(
     palette: XPlayerPalette,
     folders: List<VideoFolder>,
+    continueWatching: UnfinishedVideoInfo?,
     isLoading: Boolean,
     bottomPadding: androidx.compose.ui.unit.Dp,
+    onResumeVideo: (UnfinishedVideoInfo) -> Unit,
     onOpenFolder: (VideoFolder) -> Unit,
     onExcludeFolder: (VideoFolder) -> Unit,
     onRequestDeleteFolder: (VideoFolder) -> Unit,
@@ -980,9 +1240,19 @@ private fun FoldersTabContent(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        if (continueWatching != null) {
+            item(key = "continue_watching_capsule") {
+                ContinueWatchingCapsule(
+                    palette = palette,
+                    info = continueWatching,
+                    onClick = { onResumeVideo(continueWatching) }
+                )
+            }
+        }
+
         items(folders, key = { it.id }) { folder ->
             FolderCard(
                 palette = palette,
@@ -1007,139 +1277,138 @@ private fun FolderCard(
     val highlighted = folder.hasUnfinishedVideos
 
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(50),
         color = if (highlighted) palette.cardHighlight else palette.card,
         border = BorderStroke(
-            width = if (highlighted) 1.5.dp else 1.dp,
-            color = if (highlighted) palette.accent else palette.outlineVariant.copy(alpha = 0.45f)
+            width = 1.dp,
+            color = if (highlighted) palette.accent.copy(alpha = 0.65f) else palette.outlineVariant
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(50))
             .clickable { onClick() }
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(modifier = Modifier.size(54.dp)) {
+            Box(modifier = Modifier.size(40.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(54.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .background(
-                            if (highlighted) palette.accent.copy(alpha = 0.2f)
-                            else palette.surfaceContainerHigh
+                            if (highlighted) palette.activePill else palette.surfaceContainerHigh
+                        )
+                        .border(
+                            1.dp,
+                            if (highlighted) palette.accent.copy(alpha = 0.5f) else palette.borderStrong.copy(alpha = 0.7f),
+                            CircleShape
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_flat_folder),
                         contentDescription = null,
-                        tint = if (highlighted) palette.accent else palette.textPrimary,
-                        modifier = Modifier.size(26.dp)
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 if (highlighted) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(14.dp)
+                            .size(10.dp)
                             .clip(CircleShape)
                             .background(palette.accent)
-                            .border(2.dp, palette.cardHighlight, CircleShape)
+                            .border(1.5.dp, palette.cardHighlight, CircleShape)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(14.dp))
+            Spacer(modifier = Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = folder.name,
                     color = palette.textPrimary,
-                    fontSize = 17.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Spacer(modifier = Modifier.height(4.dp))
-
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 2.dp)
                 ) {
                     Text(
                         text = if (folder.videoCount == 1) "1 video" else "${folder.videoCount} videos",
                         color = palette.textSecondary,
-                        fontSize = 13.sp
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
                     )
                     if (highlighted) {
                         val badgeLabel = when {
-                            folder.isMostRecentUnfinished -> "Continue Watching"
+                            folder.isMostRecentUnfinished -> "Continue"
                             folder.unfinishedCount > 1 -> "${folder.unfinishedCount} Unfinished"
-                            else -> "Unfinished Video"
+                            else -> "Unfinished"
                         }
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.primaryContainer
+                            shape = RoundedCornerShape(50),
+                            color = palette.activePill,
+                            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.4f))
                         ) {
                             Text(
                                 text = badgeLabel,
-                                color = palette.onPrimaryContainer,
-                                fontSize = 11.sp,
+                                color = palette.accent,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
                             )
                         }
                     }
                 }
-
-                if (highlighted && folder.lastUnfinishedVideoName.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Last watched: ${folder.lastUnfinishedVideoName} • ${
-                            PlaybackProgressStore.formatDuration(folder.lastUnfinishedPositionMs)
-                        }",
-                        color = palette.accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
             }
 
             Box {
-                IconButton(onClick = { menuExpanded = true }) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(palette.surfaceContainerHigh)
+                        .clickable { menuExpanded = true },
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
                         imageVector = NovaIcons.MoreVert,
                         contentDescription = "Folder Options",
                         tint = palette.textSecondary,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
                 DropdownMenu(
                     expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = palette.surface
                 ) {
                     DropdownMenuItem(
-                        text = { Text("Open Folder") },
+                        text = { Text("Open Folder", color = palette.textPrimary) },
                         onClick = {
                             menuExpanded = false
                             onClick()
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Exclude Folder") },
+                        text = { Text("Exclude Folder", color = palette.textPrimary) },
                         onClick = {
                             menuExpanded = false
                             onExclude()
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Delete Folder", color = Color(0xFFEF4444)) },
+                        text = { Text("Delete Folder", color = palette.coral) },
                         onClick = {
                             menuExpanded = false
                             onDelete()
@@ -1177,8 +1446,18 @@ private fun DownloadsTabContent(
                     fontSize = 14.sp
                 )
                 Spacer(modifier = Modifier.height(14.dp))
-                Button(onClick = onOpenDownloader) {
-                    Text("Open Stream & Downloader")
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = palette.accent,
+                    modifier = Modifier.clickable { onOpenDownloader() }
+                ) {
+                    Text(
+                        text = "Open Stream & Downloader",
+                        color = palette.onAccent,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
                 }
             }
         }
@@ -1187,8 +1466,8 @@ private fun DownloadsTabContent(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(downloads, key = { it.file.absolutePath }) { item ->
             var menuExpanded by remember { mutableStateOf(false) }
@@ -1196,31 +1475,32 @@ private fun DownloadsTabContent(
             val ext = item.file.extension.uppercase()
 
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(50),
                 color = palette.card,
-                border = BorderStroke(1.dp, palette.outlineVariant.copy(alpha = 0.45f)),
+                border = BorderStroke(1.dp, palette.outlineVariant),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(50))
                     .clickable { onPlayDownload(item) }
             ) {
                 Row(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(width = 88.dp, height = 56.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.surfaceContainerHigh),
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(palette.surfaceContainerHigh)
+                            .border(1.dp, palette.borderStrong.copy(alpha = 0.6f), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
                         if (item.isAudio) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_music),
                                 contentDescription = null,
-                                tint = palette.accent,
-                                modifier = Modifier.size(26.dp)
+                                tint = palette.sage,
+                                modifier = Modifier.size(18.dp)
                             )
                         } else {
                             AsyncImage(
@@ -1238,41 +1518,66 @@ private fun DownloadsTabContent(
                         Text(
                             text = item.name,
                             color = palette.textPrimary,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = String.format("%s • %.1f MB", ext, mb),
-                            color = palette.textSecondary,
-                            fontSize = 12.sp
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(top = 2.dp)
+                        ) {
+                            Text(
+                                text = String.format("%.1f MB", mb),
+                                color = palette.textSecondary,
+                                fontSize = 11.sp
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = palette.activePill
+                            ) {
+                                Text(
+                                    text = ext,
+                                    color = palette.sage,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                     }
 
                     Box {
-                        IconButton(onClick = { menuExpanded = true }) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(palette.surfaceContainerHigh)
+                                .clickable { menuExpanded = true },
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 imageVector = NovaIcons.MoreVert,
                                 contentDescription = "Options",
                                 tint = palette.textSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                         DropdownMenu(
                             expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false }
+                            onDismissRequest = { menuExpanded = false },
+                            containerColor = palette.surface
                         ) {
                             DropdownMenuItem(
-                                text = { Text("Play") },
+                                text = { Text("Play", color = palette.textPrimary) },
                                 onClick = {
                                     menuExpanded = false
                                     onPlayDownload(item)
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Delete", color = Color(0xFFEF4444)) },
+                                text = { Text("Delete", color = palette.coral) },
                                 onClick = {
                                     menuExpanded = false
                                     onRequestDeleteDownload(item)
@@ -1312,33 +1617,38 @@ private fun MusicTabContent(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
             val isCurrent = currentTrack?.id == track.id
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(50),
                 color = if (isCurrent) palette.cardHighlight else palette.card,
                 border = BorderStroke(
-                    width = if (isCurrent) 1.5.dp else 1.dp,
-                    color = if (isCurrent) palette.accent else palette.outlineVariant.copy(alpha = 0.4f)
+                    width = 1.dp,
+                    color = if (isCurrent) palette.accent.copy(alpha = 0.65f) else palette.outlineVariant
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(50))
                     .clickable { onPlayTrack(index) }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .size(40.dp)
+                            .clip(CircleShape)
                             .background(
                                 if (isCurrent) palette.accent else palette.surfaceContainerHigh
+                            )
+                            .border(
+                                1.dp,
+                                if (isCurrent) palette.accent else palette.borderStrong.copy(alpha = 0.6f),
+                                CircleShape
                             ),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1347,8 +1657,8 @@ private fun MusicTabContent(
                                 if (isCurrent && isPlaying) android.R.drawable.ic_media_pause else R.drawable.ic_music
                             ),
                             contentDescription = null,
-                            tint = if (isCurrent) Color.White else palette.accent,
-                            modifier = Modifier.size(20.dp)
+                            tint = if (isCurrent) palette.onAccent else palette.sage,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
@@ -1358,25 +1668,33 @@ private fun MusicTabContent(
                         Text(
                             text = track.title,
                             color = if (isCurrent) palette.accent else palette.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = track.artist,
+                            text = "${track.artist} • ${formatTime(track.durationMs)}",
                             color = palette.textSecondary,
-                            fontSize = 12.5.sp,
+                            fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    Text(
-                        text = formatTime(track.durationMs),
-                        color = palette.textSecondary,
-                        fontSize = 12.sp
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (isCurrent) palette.activePill else palette.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, palette.outlineVariant)
+                    ) {
+                        Text(
+                            text = if (isCurrent) "Playing" else "Play",
+                            color = if (isCurrent) palette.sage else palette.textSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }

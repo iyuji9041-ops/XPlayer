@@ -1,31 +1,41 @@
 package com.Shyam.xplayer
 
 import android.app.PictureInPictureParams
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaScannerConnection
 import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.text.InputType
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.ScaleGestureDetector
+import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -287,21 +297,147 @@ class PlayerActivity : AppCompatActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    private fun applyFlatGlassStyle(dialog: AlertDialog) {
+    private fun dpToPx(dp: Float): Int = (dp * resources.displayMetrics.density).toInt()
+
+    private fun applyPrototypeDialogWindow(dialog: AlertDialog, widthFractionLandscape: Float = 0.44f, heightPx: Int? = null) {
         dialog.window?.let { window ->
+            val dm = resources.displayMetrics
+            val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             val params = window.attributes
-            params.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            params.x = 40
-            params.width = (Resources.getSystem().displayMetrics.widthPixels * 0.45).toInt()
+            if (isLandscape) {
+                params.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                params.x = dpToPx(20f)
+                params.width = (dm.widthPixels * widthFractionLandscape).toInt().coerceAtLeast(dpToPx(290f))
+            } else {
+                params.gravity = Gravity.CENTER
+                params.width = (dm.widthPixels * 0.88f).toInt()
+            }
+            if (heightPx != null) {
+                params.height = heightPx
+            }
             window.attributes = params
 
-            val glassDrawable = GradientDrawable().apply {
-                setColor(Color.parseColor("#99000000"))
-                cornerRadius = 48f
-                setStroke(3, Color.parseColor("#33FFFFFF"))
+            val cardDrawable = GradientDrawable().apply {
+                setColor(Color.parseColor("#14141D"))
+                cornerRadius = dpToPx(28f).toFloat()
+                setStroke(dpToPx(1f), Color.parseColor("#2C2C3E"))
             }
-            window.setBackgroundDrawable(glassDrawable)
+            window.setBackgroundDrawable(cardDrawable)
         }
+    }
+
+    private fun applyFlatGlassStyle(dialog: AlertDialog) {
+        applyPrototypeDialogWindow(dialog, widthFractionLandscape = 0.44f)
+    }
+
+    private fun showPrototypeOptionDialog(
+        title: String,
+        options: Array<String>,
+        checkedIndex: Int = -1,
+        onSelected: (Int) -> Unit
+    ) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(16f), dpToPx(16f), dpToPx(16f), dpToPx(16f))
+        }
+
+        val tvTitle = TextView(this).apply {
+            text = title
+            setTextColor(Color.parseColor("#F2F3FA"))
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(dpToPx(6f), 0, dpToPx(6f), dpToPx(12f))
+        }
+        container.addView(tvTitle)
+
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .create()
+
+        options.forEachIndexed { index, label ->
+            val isSelected = index == checkedIndex
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = if (index < options.lastIndex) dpToPx(7f) else 0
+                }
+                layoutParams = lp
+                setPadding(dpToPx(14f), dpToPx(11f), dpToPx(14f), dpToPx(11f))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isSelected) "#272738" else "#1E1E2B"))
+                    cornerRadius = 999f
+                    setStroke(
+                        dpToPx(if (isSelected) 1.5f else 1f),
+                        Color.parseColor(if (isSelected) "#A8B4FF" else "#2E2E42")
+                    )
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    dialog.dismiss()
+                    onSelected(index)
+                }
+            }
+
+            if (checkedIndex >= 0) {
+                val dotOuter = View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dpToPx(16f), dpToPx(16f)).apply {
+                        marginEnd = dpToPx(12f)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        if (isSelected) {
+                            setColor(Color.parseColor("#A8B4FF"))
+                            setStroke(dpToPx(3f), Color.parseColor("#121633"))
+                        } else {
+                            setColor(Color.TRANSPARENT)
+                            setStroke(dpToPx(1.5f), Color.parseColor("#6B6E85"))
+                        }
+                    }
+                }
+                row.addView(dotOuter)
+            }
+
+            val tvOpt = TextView(this).apply {
+                text = label
+                setTextColor(Color.parseColor(if (isSelected) "#A8B4FF" else "#F2F3FA"))
+                textSize = 14f
+                setTypeface(null, if (isSelected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(tvOpt)
+            listContainer.addView(row)
+        }
+
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(listContainer)
+        }
+        container.addView(scroll)
+
+        dialog.show()
+        val maxH = (resources.displayMetrics.heightPixels * 0.72f).toInt()
+        container.measure(
+            View.MeasureSpec.makeMeasureSpec(dpToPx(320f), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.UNSPECIFIED
+        )
+        applyPrototypeDialogWindow(
+            dialog,
+            widthFractionLandscape = 0.44f,
+            heightPx = if (container.measuredHeight > maxH) maxH else null
+        )
     }
 
     private fun startSleepTimer(mins: Long) {
@@ -319,39 +455,106 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun showCustomTimerDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(18f), dpToPx(18f), dpToPx(18f), dpToPx(16f))
+        }
+        val titleTv = TextView(this).apply {
+            text = "Custom Sleep Timer"
+            setTextColor(Color.parseColor("#F2F3FA"))
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dpToPx(12f))
+        }
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             hint = "Minutes (e.g. 45)"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#80FFFFFF"))
-            setPadding(50, 50, 50, 50)
-            background = null
+            setTextColor(Color.parseColor("#F2F3FA"))
+            setHintTextColor(Color.parseColor("#9497AD"))
+            setPadding(dpToPx(16f), dpToPx(12f), dpToPx(16f), dpToPx(12f))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E1E2B"))
+                cornerRadius = 999f
+                setStroke(dpToPx(1f), Color.parseColor("#2E2E42"))
+            }
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Custom Sleep Timer")
-            .setView(input)
-            .setPositiveButton("Start") { _, _ ->
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dpToPx(14f), 0, 0)
+        }
+        val dialog = AlertDialog.Builder(this).setView(container).create()
+        val cancelBtn = TextView(this).apply {
+            text = "Cancel"
+            setTextColor(Color.parseColor("#9497AD"))
+            textSize = 13f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(dpToPx(16f), dpToPx(9f), dpToPx(16f), dpToPx(9f))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E1E2B"))
+                cornerRadius = 999f
+                setStroke(dpToPx(1f), Color.parseColor("#2E2E42"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dpToPx(8f) }
+            setOnClickListener { dialog.dismiss() }
+        }
+        val startBtn = TextView(this).apply {
+            text = "Start"
+            setTextColor(Color.parseColor("#121633"))
+            textSize = 13f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(dpToPx(20f), dpToPx(9f), dpToPx(20f), dpToPx(9f))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#A8B4FF"))
+                cornerRadius = 999f
+            }
+            setOnClickListener {
                 val mins = input.text.toString().toLongOrNull() ?: 0L
                 if (mins > 0) startSleepTimer(mins)
+                dialog.dismiss()
             }
-            .setNegativeButton("Cancel", null)
-            .create()
+        }
+        btnRow.addView(cancelBtn)
+        btnRow.addView(startBtn)
+        container.addView(titleTv)
+        container.addView(input)
+        container.addView(btnRow)
+
         dialog.show()
-        applyFlatGlassStyle(dialog)
+        applyPrototypeDialogWindow(dialog, widthFractionLandscape = 0.42f)
     }
 
     private fun showPlaylistDialog() {
         if (playlistFiles.isEmpty()) return
 
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(14f), dpToPx(16f), dpToPx(14f), dpToPx(14f))
+        }
+        val titleTv = TextView(this).apply {
+            text = "Folder Videos (${playlistFiles.size})"
+            setTextColor(Color.parseColor("#F2F3FA"))
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(dpToPx(6f), 0, dpToPx(6f), dpToPx(10f))
+        }
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@PlayerActivity)
-            setPadding(24, 24, 24, 24)
             clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
         }
+        container.addView(titleTv)
+        container.addView(recyclerView)
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Folder Videos")
-            .setView(recyclerView)
+            .setView(container)
             .create()
 
         recyclerView.adapter = PlaylistAdapter(playlistFiles, currentFileIndex) { index ->
@@ -361,21 +564,120 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         dialog.show()
+        applyPrototypeDialogWindow(
+            dialog,
+            widthFractionLandscape = 0.52f,
+            heightPx = (Resources.getSystem().displayMetrics.heightPixels * 0.78).toInt()
+        )
+    }
 
-        dialog.window?.let { window ->
-            val params = window.attributes
-            params.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            params.x = 40
-            params.width = (Resources.getSystem().displayMetrics.widthPixels * 0.55).toInt()
-            params.height = (Resources.getSystem().displayMetrics.heightPixels * 0.80).toInt()
-            window.attributes = params
-
-            val glassDrawable = GradientDrawable().apply {
-                setColor(Color.parseColor("#E6000000"))
-                cornerRadius = 48f
-                setStroke(3, Color.parseColor("#33FFFFFF"))
+    private fun findVideoSurfaceView(root: View): SurfaceView? {
+        if (root is SurfaceView && root.holder?.surface?.isValid == true && root.width > 0 && root.height > 0) {
+            return root
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findVideoSurfaceView(root.getChildAt(i))?.let { return it }
             }
-            window.setBackgroundDrawable(glassDrawable)
+        }
+        return null
+    }
+
+    private fun findVideoTextureView(root: View): TextureView? {
+        if (root is TextureView && root.isAvailable && root.width > 0 && root.height > 0) {
+            return root
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findVideoTextureView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun captureVideoScreenshot() {
+        if (isAudioOnly) {
+            Toast.makeText(this, "Screenshot only works in Video mode", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val sv = findVideoSurfaceView(videoLayout)
+        if (sv != null) {
+            val bmp = Bitmap.createBitmap(sv.width, sv.height, Bitmap.Config.ARGB_8888)
+            PixelCopy.request(sv, bmp, { result ->
+                if (result == PixelCopy.SUCCESS) {
+                    saveScreenshotBitmap(bmp)
+                } else {
+                    bmp.recycle()
+                    Toast.makeText(this, "Could not capture video frame", Toast.LENGTH_SHORT).show()
+                }
+            }, Handler(Looper.getMainLooper()))
+            return
+        }
+
+        val tv = findVideoTextureView(videoLayout)
+        val texBmp = tv?.bitmap
+        if (texBmp != null) {
+            saveScreenshotBitmap(texBmp)
+            return
+        }
+
+        Toast.makeText(this, "Start playing video to capture screenshot", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveScreenshotBitmap(bitmap: Bitmap) {
+        val rawTitle = currentTitleState.value.ifBlank { "XPlayer" }
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .take(30)
+        val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        val fileName = "${rawTitle}_${ts}.png"
+
+        CoroutineScope(Dispatchers.IO).launch {
+            var saved = false
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/XPlayer")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                        saved = true
+                    }
+                } else {
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                        "XPlayer"
+                    )
+                    if (!dir.exists()) dir.mkdirs()
+                    val dest = File(dir, fileName)
+                    dest.outputStream().use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                    MediaScannerConnection.scanFile(this@PlayerActivity, arrayOf(dest.absolutePath), null, null)
+                    saved = true
+                }
+            } catch (_: Exception) {
+                saved = false
+            } finally {
+                bitmap.recycle()
+            }
+
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    this@PlayerActivity,
+                    if (saved) "Screenshot saved to Pictures/XPlayer" else "Failed to save screenshot",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 
@@ -530,6 +832,7 @@ class PlayerActivity : AppCompatActivity() {
         val myButtons = listOf(
             SideBtn(10, R.drawable.ic_settings_gear),
             SideBtn(1, R.drawable.ic_rotate),
+            SideBtn(11, R.drawable.ic_screenshot),
             SideBtn(2, R.drawable.ic_playlist),
             SideBtn(3, R.drawable.ic_speed),
             SideBtn(4, R.drawable.ic_music),
@@ -550,16 +853,20 @@ class PlayerActivity : AppCompatActivity() {
                         ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     } else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                 }
+                11 -> captureVideoScreenshot()
                 2 -> showPlaylistDialog()
                 3 -> {
                     val speeds = arrayOf("0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x")
                     val speedValues = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-                    val dialog = AlertDialog.Builder(this)
-                        .setTitle("Speed")
-                        .setItems(speeds) { _, which -> vlcPlayer?.rate = speedValues[which] }
-                        .create()
-                    dialog.show()
-                    applyFlatGlassStyle(dialog)
+                    val curRate = vlcPlayer?.rate ?: 1.0f
+                    val checkedIdx = speedValues.indexOfFirst { kotlin.math.abs(it - curRate) < 0.05f }.coerceAtLeast(0)
+                    showPrototypeOptionDialog(
+                        title = "Playback Speed",
+                        options = speeds,
+                        checkedIndex = checkedIdx
+                    ) { which ->
+                        vlcPlayer?.rate = speedValues[which]
+                    }
                 }
                 4 -> {
                     vlcPlayer?.let { player ->
@@ -568,16 +875,14 @@ class PlayerActivity : AppCompatActivity() {
                             val currentId = player.audioTrack
                             val checkedIdx = tracks.indexOfFirst { it.id == currentId }
                             val trackNames = tracks.map { it.name }.toTypedArray()
-                            val dialog = AlertDialog.Builder(this)
-                                .setTitle("Select Audio Track")
-                                .setSingleChoiceItems(trackNames, checkedIdx) { dlg, which ->
-                                    player.setAudioTrack(tracks[which].id)
-                                    Toast.makeText(this, "Audio: ${tracks[which].name}", Toast.LENGTH_SHORT).show()
-                                    dlg.dismiss()
-                                }
-                                .create()
-                            dialog.show()
-                            applyFlatGlassStyle(dialog)
+                            showPrototypeOptionDialog(
+                                title = "Select Audio Track",
+                                options = trackNames,
+                                checkedIndex = checkedIdx
+                            ) { which ->
+                                player.setAudioTrack(tracks[which].id)
+                                Toast.makeText(this, "Audio: ${tracks[which].name}", Toast.LENGTH_SHORT).show()
+                            }
                         } else {
                             Toast.makeText(this, "No audio tracks found", Toast.LENGTH_SHORT).show()
                         }
@@ -590,16 +895,14 @@ class PlayerActivity : AppCompatActivity() {
                             val currentId = player.spuTrack
                             val checkedIdx = tracks.indexOfFirst { it.id == currentId }
                             val trackNames = tracks.map { it.name }.toTypedArray()
-                            val dialog = AlertDialog.Builder(this)
-                                .setTitle("Select Subtitle")
-                                .setSingleChoiceItems(trackNames, checkedIdx) { dlg, which ->
-                                    player.setSpuTrack(tracks[which].id)
-                                    Toast.makeText(this, "Subtitle: ${tracks[which].name}", Toast.LENGTH_SHORT).show()
-                                    dlg.dismiss()
-                                }
-                                .create()
-                            dialog.show()
-                            applyFlatGlassStyle(dialog)
+                            showPrototypeOptionDialog(
+                                title = "Select Subtitle",
+                                options = trackNames,
+                                checkedIndex = checkedIdx
+                            ) { which ->
+                                player.setSpuTrack(tracks[which].id)
+                                Toast.makeText(this, "Subtitle: ${tracks[which].name}", Toast.LENGTH_SHORT).show()
+                            }
                         } else {
                             Toast.makeText(this, "No subtitles found", Toast.LENGTH_SHORT).show()
                         }
@@ -618,23 +921,22 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 7 -> {
                     val timerOptions = arrayOf("15 Mins", "30 Mins", "60 Mins", "Custom", "Turn Off")
-                    val dialog = AlertDialog.Builder(this)
-                        .setTitle("Sleep Timer")
-                        .setItems(timerOptions) { _, which ->
-                            when (which) {
-                                0 -> startSleepTimer(15)
-                                1 -> startSleepTimer(30)
-                                2 -> startSleepTimer(60)
-                                3 -> showCustomTimerDialog()
-                                4 -> {
-                                    sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
-                                    sleepRunnable = null
-                                    Toast.makeText(this, "Timer Off", Toast.LENGTH_SHORT).show()
-                                }
+                    showPrototypeOptionDialog(
+                        title = "Sleep Timer",
+                        options = timerOptions
+                    ) { which ->
+                        when (which) {
+                            0 -> startSleepTimer(15)
+                            1 -> startSleepTimer(30)
+                            2 -> startSleepTimer(60)
+                            3 -> showCustomTimerDialog()
+                            4 -> {
+                                sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
+                                sleepRunnable = null
+                                Toast.makeText(this, "Timer Off", Toast.LENGTH_SHORT).show()
                             }
-                        }.create()
-                    dialog.show()
-                    applyFlatGlassStyle(dialog)
+                        }
+                    }
                 }
                 8 -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -675,6 +977,9 @@ class PlayerActivity : AppCompatActivity() {
             vlcPlayer?.volume = if (isChecked) 200 else 100
             Toast.makeText(this, if (isChecked) "Audio Boost 200% Enabled" else "Normal Audio", Toast.LENGTH_SHORT).show()
         }
+        view.findViewById<View>(R.id.rowAudioBoost)?.setOnClickListener {
+            switchBoost?.toggle()
+        }
 
         val tvAudioValue = view.findViewById<TextView>(R.id.tvQuickAudioTrackValue)
         val tvAudioLabel = view.findViewById<TextView>(R.id.tvAudioTrackLabel)
@@ -691,16 +996,14 @@ class PlayerActivity : AppCompatActivity() {
                 val activeId = vlcPlayer?.audioTrack ?: -1
                 val checkedIdx = latestTracks.indexOfFirst { it.id == activeId }
                 val trackNames = latestTracks.map { it.name }.toTypedArray()
-                val dialog = AlertDialog.Builder(this)
-                    .setTitle("Select Audio Track")
-                    .setSingleChoiceItems(trackNames, checkedIdx) { dlg, which ->
-                        vlcPlayer?.setAudioTrack(latestTracks[which].id)
-                        tvAudioValue?.text = latestTracks[which].name
-                        dlg.dismiss()
-                    }
-                    .create()
-                dialog.show()
-                applyFlatGlassStyle(dialog)
+                showPrototypeOptionDialog(
+                    title = "Select Audio Track",
+                    options = trackNames,
+                    checkedIndex = checkedIdx
+                ) { which ->
+                    vlcPlayer?.setAudioTrack(latestTracks[which].id)
+                    tvAudioValue?.text = latestTracks[which].name
+                }
             } else {
                 Toast.makeText(this, "No alternate audio tracks", Toast.LENGTH_SHORT).show()
             }
@@ -721,16 +1024,14 @@ class PlayerActivity : AppCompatActivity() {
                 val activeId = vlcPlayer?.spuTrack ?: -1
                 val checkedIdx = latestSubs.indexOfFirst { it.id == activeId }
                 val names = latestSubs.map { it.name }.toTypedArray()
-                val dialog = AlertDialog.Builder(this)
-                    .setTitle("Select Subtitle")
-                    .setSingleChoiceItems(names, checkedIdx) { dlg, which ->
-                        vlcPlayer?.setSpuTrack(latestSubs[which].id)
-                        tvSubValue?.text = latestSubs[which].name
-                        dlg.dismiss()
-                    }
-                    .create()
-                dialog.show()
-                applyFlatGlassStyle(dialog)
+                showPrototypeOptionDialog(
+                    title = "Select Subtitle",
+                    options = names,
+                    checkedIndex = checkedIdx
+                ) { which ->
+                    vlcPlayer?.setSpuTrack(latestSubs[which].id)
+                    tvSubValue?.text = latestSubs[which].name
+                }
             } else {
                 Toast.makeText(this, "No subtitles found", Toast.LENGTH_SHORT).show()
             }
@@ -741,39 +1042,42 @@ class PlayerActivity : AppCompatActivity() {
 
         view.findViewById<View>(R.id.rowSleepTimer)?.setOnClickListener {
             val timerOptions = arrayOf("15 Mins", "30 Mins", "60 Mins", "Custom", "Turn Off")
-            AlertDialog.Builder(this)
-                .setTitle("Sleep Timer")
-                .setItems(timerOptions) { _, which ->
-                    when (which) {
-                        0 -> { startSleepTimer(15); tvTimerValue?.text = "15m" }
-                        1 -> { startSleepTimer(30); tvTimerValue?.text = "30m" }
-                        2 -> { startSleepTimer(60); tvTimerValue?.text = "60m" }
-                        3 -> showCustomTimerDialog()
-                        4 -> {
-                            sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
-                            sleepRunnable = null
-                            tvTimerValue?.text = "Off"
-                            Toast.makeText(this, "Timer Off", Toast.LENGTH_SHORT).show()
-                        }
+            showPrototypeOptionDialog(
+                title = "Sleep Timer",
+                options = timerOptions
+            ) { which ->
+                when (which) {
+                    0 -> { startSleepTimer(15); tvTimerValue?.text = "15m" }
+                    1 -> { startSleepTimer(30); tvTimerValue?.text = "30m" }
+                    2 -> { startSleepTimer(60); tvTimerValue?.text = "60m" }
+                    3 -> showCustomTimerDialog()
+                    4 -> {
+                        sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
+                        sleepRunnable = null
+                        tvTimerValue?.text = "Off"
+                        Toast.makeText(this, "Timer Off", Toast.LENGTH_SHORT).show()
                     }
                 }
-                .show()
+            }
         }
 
         val tvSpeedValue = view.findViewById<TextView>(R.id.tvQuickSpeedValue)
         val currentRate = vlcPlayer?.rate ?: 1.0f
-        tvSpeedValue?.text = if (currentRate == 1.0f) "Normal (1.0x)" else "${currentRate}x"
+        tvSpeedValue?.text = if (currentRate == 1.0f) "1.0x" else "${currentRate}x"
 
         view.findViewById<View>(R.id.rowPlaybackSpeed)?.setOnClickListener {
-            val speeds = arrayOf("0.5x", "0.75x", "Normal (1.0x)", "1.25x", "1.5x", "2.0x")
+            val speeds = arrayOf("0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x")
             val speedValues = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-            AlertDialog.Builder(this)
-                .setTitle("Playback Speed")
-                .setItems(speeds) { _, which ->
-                    vlcPlayer?.rate = speedValues[which]
-                    tvSpeedValue?.text = speeds[which]
-                }
-                .show()
+            val rateNow = vlcPlayer?.rate ?: 1.0f
+            val checkedIdx = speedValues.indexOfFirst { kotlin.math.abs(it - rateNow) < 0.05f }.coerceAtLeast(0)
+            showPrototypeOptionDialog(
+                title = "Playback Speed",
+                options = speeds,
+                checkedIndex = checkedIdx
+            ) { which ->
+                vlcPlayer?.rate = speedValues[which]
+                tvSpeedValue?.text = speeds[which]
+            }
         }
 
         val tvAspectValue = view.findViewById<TextView>(R.id.tvQuickAspectValue)
@@ -794,6 +1098,9 @@ class PlayerActivity : AppCompatActivity() {
                 disableBackgroundAudioMode()
             }
         }
+        view.findViewById<View>(R.id.rowBgAudio)?.setOnClickListener {
+            switchBg?.toggle()
+        }
 
         dialog.show()
 
@@ -803,20 +1110,20 @@ class PlayerActivity : AppCompatActivity() {
             val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             if (isLandscape) {
                 lp.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                lp.x = 48
-                lp.width = (displayMetrics.widthPixels * 0.44).toInt().coerceAtLeast(320)
+                lp.x = dpToPx(20f)
+                lp.width = (displayMetrics.widthPixels * 0.44).toInt().coerceAtLeast(dpToPx(310f))
             } else {
                 lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                lp.y = 36
+                lp.y = dpToPx(18f)
                 lp.width = (displayMetrics.widthPixels * 0.92).toInt()
             }
             w.attributes = lp
-            val glassDrawable = GradientDrawable().apply {
-                setColor(Color.parseColor("#E6181818"))
-                cornerRadius = 36f
-                setStroke(2, Color.parseColor("#26FFFFFF"))
+            val cardDrawable = GradientDrawable().apply {
+                setColor(Color.parseColor("#14141D"))
+                cornerRadius = dpToPx(28f).toFloat()
+                setStroke(dpToPx(1f), Color.parseColor("#2C2C3E"))
             }
-            w.setBackgroundDrawable(glassDrawable)
+            w.setBackgroundDrawable(cardDrawable)
         }
     }
 
@@ -1285,20 +1592,27 @@ class PlayerActivity : AppCompatActivity() {
 
             init {
                 root.orientation = LinearLayout.HORIZONTAL
-                root.setPadding(0, 16, 0, 16)
+                root.setPadding(dpToPx(10f), dpToPx(8f), dpToPx(14f), dpToPx(8f))
                 root.gravity = Gravity.CENTER_VERTICAL
 
-                imgThumbnail.layoutParams = LinearLayout.LayoutParams(240, 135).apply {
-                    marginEnd = 32
+                imgThumbnail.layoutParams = LinearLayout.LayoutParams(dpToPx(72f), dpToPx(44f)).apply {
+                    marginEnd = dpToPx(12f)
                 }
                 imgThumbnail.scaleType = ImageView.ScaleType.CENTER_CROP
-                imgThumbnail.setBackgroundColor(Color.parseColor("#333333"))
+                imgThumbnail.clipToOutline = true
+                imgThumbnail.outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, dpToPx(12f).toFloat())
+                    }
+                }
+                imgThumbnail.setBackgroundColor(Color.parseColor("#232333"))
 
                 tvTitle.layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
                 )
-                tvTitle.textSize = 15f
+                tvTitle.textSize = 13.5f
                 tvTitle.maxLines = 2
                 tvTitle.ellipsize = android.text.TextUtils.TruncateAt.END
 
@@ -1309,10 +1623,12 @@ class PlayerActivity : AppCompatActivity() {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
             val layout = LinearLayout(parent.context).apply {
-                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                val typedValue = android.util.TypedValue()
-                context.theme.resolveAttribute(android.R.attr.selectableItemBackground, typedValue, true)
-                background = androidx.core.content.ContextCompat.getDrawable(context, typedValue.resourceId)
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dpToPx(8f)
+                }
                 isClickable = true
                 isFocusable = true
             }
@@ -1321,19 +1637,29 @@ class PlayerActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: ViewHolder, position: Int) {
             val file = files[position]
+            val isCurrent = currentPlayingIndex == position
             holder.tvTitle.text = file.name
 
-            if (currentPlayingIndex == position) {
-                holder.tvTitle.setTextColor(Color.parseColor("#4CAF50"))
+            holder.root.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isCurrent) "#272738" else "#1E1E2B"))
+                cornerRadius = 999f
+                setStroke(
+                    dpToPx(if (isCurrent) 1.5f else 1f),
+                    Color.parseColor(if (isCurrent) "#A8B4FF" else "#2E2E42")
+                )
+            }
+
+            if (isCurrent) {
+                holder.tvTitle.setTextColor(Color.parseColor("#A8B4FF"))
                 holder.tvTitle.setTypeface(null, android.graphics.Typeface.BOLD)
             } else {
-                holder.tvTitle.setTextColor(Color.WHITE)
+                holder.tvTitle.setTextColor(Color.parseColor("#F2F3FA"))
                 holder.tvTitle.setTypeface(null, android.graphics.Typeface.NORMAL)
             }
 
             Glide.with(holder.itemView.context)
                 .load(Uri.fromFile(file))
-                .override(240, 135)
+                .override(200, 120)
                 .into(holder.imgThumbnail)
 
             holder.root.setOnClickListener { onItemClick(position) }

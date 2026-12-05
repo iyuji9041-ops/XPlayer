@@ -557,13 +557,13 @@ class VideoAdapter(
             }
             holder.tvResumeBadge.setTextColor(Color.WHITE)
 
-            // Highlight the entire unfinished video card clearly
+            // Highlight the entire unfinished video card clearly in prototype pill style
             val density = context.resources.displayMetrics.density
             val cardBg = GradientDrawable().apply {
                 setColor(palette.cardHighlightInt)
-                cornerRadius = 14f * density
+                cornerRadius = 22f * density
                 setStroke(
-                    ((if (unfinished.isMostRecent) 1.8f else 1.2f) * density).toInt(),
+                    ((if (unfinished.isMostRecent) 1.6f else 1.2f) * density).toInt(),
                     palette.borderHighlightInt
                 )
             }
@@ -574,8 +574,8 @@ class VideoAdapter(
             val density = context.resources.displayMetrics.density
             val cardBg = GradientDrawable().apply {
                 setColor(palette.cardInt)
-                cornerRadius = 14f * density
-                setStroke((1f * density).toInt(), Color.argb(30, 148, 163, 184))
+                cornerRadius = 22f * density
+                setStroke((1f * density).toInt(), Color.parseColor("#262636"))
             }
             holder.root.background = cardBg
         }

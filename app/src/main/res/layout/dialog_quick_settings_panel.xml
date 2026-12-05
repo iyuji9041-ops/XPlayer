@@ -1,372 +1,491 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_dialog_glass"
-    android:orientation="vertical"
-    android:paddingVertical="14dp"
-    android:paddingHorizontal="16dp">
+    android:clipToPadding="false"
+    android:overScrollMode="never"
+    android:scrollbars="none">
 
-    <!-- Row 1: Audio Boost / Stable Volume -->
-    <RelativeLayout
-        android:id="@+id/rowAudioBoost"
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="14dp">
 
-        <ImageView
-            android:id="@+id/iconBoost"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_eq"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconBoost"
-            android:text="Audio Boost (200%)"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
-
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/switchQuickBoost"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
-            android:theme="@style/ThemeOverlay.AppCompat.Dark" />
-    </RelativeLayout>
-
-    <!-- Row 2: Audio Track -->
-    <RelativeLayout
-        android:id="@+id/rowAudioTrack"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
-
-        <ImageView
-            android:id="@+id/iconAudioTrack"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_music"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:id="@+id/tvAudioTrackLabel"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconAudioTrack"
-            android:text="Audio track"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
-
+        <!-- Header -->
         <LinearLayout
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
             android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:orientation="horizontal"
+            android:paddingHorizontal="6dp"
+            android:paddingBottom="10dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="Quick Control Panel"
+                    android:textColor="#F2F3FA"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:text="Tap any pill to adjust live playback"
+                    android:textColor="#9497AD"
+                    android:textSize="11sp" />
+            </LinearLayout>
 
             <TextView
-                android:id="@+id/tvQuickAudioTrackValue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:background="@drawable/bg_pill_value"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="4dp"
+                android:text="Live Sync"
+                android:textColor="#A8B4FF"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Row 1: Audio Boost / Stable Volume -->
+        <RelativeLayout
+            android:id="@+id/rowAudioBoost"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginBottom="7dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="12dp">
+
+            <ImageView
+                android:id="@+id/iconBoost"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_eq"
+                app:tint="#A8B4FF" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toEndOf="@id/iconBoost"
+                android:fontFamily="sans-serif-medium"
+                android:text="Audio Boost (200%)"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/switchQuickBoost"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                app:thumbTint="#A8B4FF"
+                app:trackTint="#272738" />
+        </RelativeLayout>
+
+        <!-- Row 2: Audio Track -->
+        <RelativeLayout
+            android:id="@+id/rowAudioTrack"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginBottom="7dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
+
+            <ImageView
+                android:id="@+id/iconAudioTrack"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_music"
+                app:tint="#A8B4FF" />
+
+            <TextView
+                android:id="@+id/tvAudioTrackLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toStartOf="@id/wrapAudioValue"
+                android:layout_toEndOf="@id/iconAudioTrack"
                 android:ellipsize="end"
-                android:maxWidth="130dp"
+                android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
-                android:text="Default"
-                android:textColor="#80FFFFFF"
-                android:textSize="13sp" />
+                android:text="Audio track"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
 
-            <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:layout_marginStart="4dp"
-                android:src="@drawable/ic_chevron_right"
-                app:tint="#80FFFFFF" />
-        </LinearLayout>
-    </RelativeLayout>
-
-    <!-- Row 3: Subtitles / CC -->
-    <RelativeLayout
-        android:id="@+id/rowSubtitles"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
-
-        <ImageView
-            android:id="@+id/iconSubtitles"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_subtitle"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:id="@+id/tvSubtitlesLabel"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconSubtitles"
-            android:text="Subtitles / CC"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/tvQuickSubtitlesValue"
+            <LinearLayout
+                android:id="@+id/wrapAudioValue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_pill_value"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp">
+
+                <TextView
+                    android:id="@+id/tvQuickAudioTrackValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxWidth="110dp"
+                    android:maxLines="1"
+                    android:text="Default"
+                    android:textColor="#A8B4FF"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginStart="4dp"
+                    android:src="@drawable/ic_chevron_right"
+                    app:tint="#A8B4FF" />
+            </LinearLayout>
+        </RelativeLayout>
+
+        <!-- Row 3: Subtitles / CC -->
+        <RelativeLayout
+            android:id="@+id/rowSubtitles"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginBottom="7dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
+
+            <ImageView
+                android:id="@+id/iconSubtitles"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_subtitle"
+                app:tint="#84C99B" />
+
+            <TextView
+                android:id="@+id/tvSubtitlesLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toStartOf="@id/wrapSubValue"
+                android:layout_toEndOf="@id/iconSubtitles"
                 android:ellipsize="end"
-                android:maxWidth="130dp"
+                android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
-                android:text="Off"
-                android:textColor="#80FFFFFF"
-                android:textSize="13sp" />
+                android:text="Subtitles / CC"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
 
-            <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:layout_marginStart="4dp"
-                android:src="@drawable/ic_chevron_right"
-                app:tint="#80FFFFFF" />
-        </LinearLayout>
-    </RelativeLayout>
-
-    <!-- Row 4: Sleep timer -->
-    <RelativeLayout
-        android:id="@+id/rowSleepTimer"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
-
-        <ImageView
-            android:id="@+id/iconSleep"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_timer"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconSleep"
-            android:text="Sleep timer"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/tvQuickTimerValue"
+            <LinearLayout
+                android:id="@+id/wrapSubValue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Off"
-                android:textColor="#80FFFFFF"
-                android:textSize="13sp" />
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_pill_value"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp">
+
+                <TextView
+                    android:id="@+id/tvQuickSubtitlesValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxWidth="110dp"
+                    android:maxLines="1"
+                    android:text="Off"
+                    android:textColor="#84C99B"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginStart="4dp"
+                    android:src="@drawable/ic_chevron_right"
+                    app:tint="#84C99B" />
+            </LinearLayout>
+        </RelativeLayout>
+
+        <!-- Row 4: Sleep timer -->
+        <RelativeLayout
+            android:id="@+id/rowSleepTimer"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginBottom="7dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
 
             <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:layout_marginStart="4dp"
-                android:src="@drawable/ic_chevron_right"
-                app:tint="#80FFFFFF" />
-        </LinearLayout>
-    </RelativeLayout>
-
-    <!-- Row 5: Playback speed -->
-    <RelativeLayout
-        android:id="@+id/rowPlaybackSpeed"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
-
-        <ImageView
-            android:id="@+id/iconSpeed"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_speed"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconSpeed"
-            android:text="Playback speed"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+                android:id="@+id/iconSleep"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_timer"
+                app:tint="#A8B4FF" />
 
             <TextView
-                android:id="@+id/tvQuickSpeedValue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Normal (1.0x)"
-                android:textColor="#80FFFFFF"
-                android:textSize="13sp" />
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toEndOf="@id/iconSleep"
+                android:fontFamily="sans-serif-medium"
+                android:text="Sleep timer"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_pill_value"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp">
+
+                <TextView
+                    android:id="@+id/tvQuickTimerValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Off"
+                    android:textColor="#A8B4FF"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginStart="4dp"
+                    android:src="@drawable/ic_chevron_right"
+                    app:tint="#A8B4FF" />
+            </LinearLayout>
+        </RelativeLayout>
+
+        <!-- Row 5: Playback speed -->
+        <RelativeLayout
+            android:id="@+id/rowPlaybackSpeed"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginBottom="7dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
 
             <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:layout_marginStart="4dp"
-                android:src="@drawable/ic_chevron_right"
-                app:tint="#80FFFFFF" />
-        </LinearLayout>
-    </RelativeLayout>
-
-    <!-- Row 6: Aspect Ratio -->
-    <RelativeLayout
-        android:id="@+id/rowAspectRatio"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
-
-        <ImageView
-            android:id="@+id/iconAspect"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_aspect_ratio"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconAspect"
-            android:text="Aspect Ratio"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+                android:id="@+id/iconSpeed"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_speed"
+                app:tint="#A8B4FF" />
 
             <TextView
-                android:id="@+id/tvQuickAspectValue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Fit (Default)"
-                android:textColor="#80FFFFFF"
-                android:textSize="13sp" />
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toEndOf="@id/iconSpeed"
+                android:fontFamily="sans-serif-medium"
+                android:text="Playback speed"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_pill_value"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp">
+
+                <TextView
+                    android:id="@+id/tvQuickSpeedValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="1.0x"
+                    android:textColor="#A8B4FF"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginStart="4dp"
+                    android:src="@drawable/ic_chevron_right"
+                    app:tint="#A8B4FF" />
+            </LinearLayout>
+        </RelativeLayout>
+
+        <!-- Row 6: Aspect Ratio -->
+        <RelativeLayout
+            android:id="@+id/rowAspectRatio"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginBottom="7dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
 
             <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:layout_marginStart="4dp"
-                android:src="@drawable/ic_chevron_right"
-                app:tint="#80FFFFFF" />
-        </LinearLayout>
-    </RelativeLayout>
+                android:id="@+id/iconAspect"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_aspect_ratio"
+                app:tint="#84C99B" />
 
-    <!-- Row 7: Background Audio Play -->
-    <RelativeLayout
-        android:id="@+id/rowBgAudio"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="8dp">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toEndOf="@id/iconAspect"
+                android:fontFamily="sans-serif-medium"
+                android:text="Aspect Ratio"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
 
-        <ImageView
-            android:id="@+id/iconBgAudio"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_centerVertical="true"
-            android:src="@drawable/ic_earbud"
-            app:tint="#FFFFFF" />
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_pill_value"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerVertical="true"
-            android:layout_marginStart="14dp"
-            android:layout_toEndOf="@id/iconBgAudio"
-            android:text="Background Audio"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:fontFamily="sans-serif-medium" />
+                <TextView
+                    android:id="@+id/tvQuickAspectValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Fit"
+                    android:textColor="#84C99B"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
 
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/switchQuickBgAudio"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_alignParentEnd="true"
-            android:layout_centerVertical="true"
-            android:theme="@style/ThemeOverlay.AppCompat.Dark" />
-    </RelativeLayout>
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginStart="4dp"
+                    android:src="@drawable/ic_chevron_right"
+                    app:tint="#84C99B" />
+            </LinearLayout>
+        </RelativeLayout>
 
-</LinearLayout>
+        <!-- Row 7: Background Audio Play -->
+        <RelativeLayout
+            android:id="@+id/rowBgAudio"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:background="@drawable/bg_pill_row"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:paddingStart="10dp"
+            android:paddingEnd="12dp">
+
+            <ImageView
+                android:id="@+id/iconBgAudio"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_circle_tonal"
+                android:padding="8dp"
+                android:src="@drawable/ic_earbud"
+                app:tint="#9497AD" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_centerVertical="true"
+                android:layout_marginStart="12dp"
+                android:layout_toEndOf="@id/iconBgAudio"
+                android:fontFamily="sans-serif-medium"
+                android:text="Background Audio"
+                android:textColor="#F2F3FA"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/switchQuickBgAudio"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                app:thumbTint="#A8B4FF"
+                app:trackTint="#272738" />
+        </RelativeLayout>
+
+    </LinearLayout>
+</ScrollView>
