@@ -1,17 +1,13 @@
 package com.Shyam.xplayer
 
+import android.Manifest
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.media.MediaScannerConnection
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.MediaStore
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,22 +45,22 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import com.Shyam.xplayer.model.YouTubeAudioQuality
 import com.Shyam.xplayer.model.YouTubeSubtitle
 import com.Shyam.xplayer.model.YouTubeVideoItem
+import com.Shyam.xplayer.service.DownloadJobRequest
+import com.Shyam.xplayer.service.MediaDownloadService
+import com.Shyam.xplayer.service.SaveFolderChoice
 import com.Shyam.xplayer.util.ExtractionEngine
 import com.Shyam.xplayer.util.NovaIcons
 import com.Shyam.xplayer.util.ThemeManager
 import com.Shyam.xplayer.util.XPlayerPalette
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.File
-import java.util.concurrent.TimeUnit
+import java.util.Locale
 
 class OnlineStreamActivity : ComponentActivity() {
 
@@ -91,21 +88,6 @@ class OnlineStreamActivity : ComponentActivity() {
     }
 }
 
-data class RecentDownload(
-    val title: String,
-    val format: String,
-    val status: String,
-    val isSuccess: Boolean = false,
-    val time: Long = System.currentTimeMillis()
-)
-
-private enum class SaveFolderChoice {
-    MEDIA_XPLAYER,
-    DOWNLOADS_XPLAYER,
-    DOWNLOADS_ROOT,
-    CUSTOM_TREE
-}
-
 private data class PendingDownloadRequest(
     val sourceUrl: String,
     val directStreamUrl: String,
@@ -116,8 +98,36 @@ private data class PendingDownloadRequest(
     val label: String,
     val formatId: String,
     val hasAudioInVideoFormat: Boolean,
-    val subtitleToDownload: YouTubeSubtitle?
+    val selectedAudioTracks: List<YouTubeAudioQuality>,
+    val selectedSubtitles: List<YouTubeSubtitle>,
+    val embedThumbnail: Boolean,
+    val trimEnabled: Boolean,
+    val trimStartSec: Long,
+    val trimEndSec: Long,
+    val totalDurationSec: Long,
+    val forceKeyframesAtCuts: Boolean
 )
+
+private fun formatDurationLabel(totalSec: Long): String {
+    val s = totalSec.coerceAtLeast(0L)
+    val h = s / 3600L
+    val m = (s % 3600L) / 60L
+    val rem = s % 60L
+    return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, rem)
+    else String.format(Locale.US, "%02d:%02d", m, rem)
+}
+
+private fun parseTimestampInput(text: String): Long? {
+    val clean = text.trim()
+    if (clean.isEmpty()) return null
+    val parts = clean.split(":").map { it.trim().toLongOrNull() ?: return null }
+    return when (parts.size) {
+        1 -> parts[0].coerceAtLeast(0L)
+        2 -> (parts[0] * 60L + parts[1]).coerceAtLeast(0L)
+        3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]).coerceAtLeast(0L)
+        else -> null
+    }
+}
 
 @Composable
 fun OnlineStreamScreen(
@@ -133,15 +143,26 @@ fun OnlineStreamScreen(
     var analyzedItem by remember { mutableStateOf<YouTubeVideoItem?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // Download state
-    var isDownloading by remember { mutableStateOf(false) }
-    var downloadProgressText by remember { mutableStateOf("") }
-    var downloadPercent by remember { mutableFloatStateOf(0f) }
-    var downloadingTitle by remember { mutableStateOf("") }
+    // Live background download service state
+    val serviceState by MediaDownloadService.uiState.collectAsState()
 
-    // CC / Subtitle download state
+    // Multi-Audio (Dubbed) selection state
+    var selectedAudioTracks by remember { mutableStateOf<List<YouTubeAudioQuality>>(emptyList()) }
+
+    // CC / Multiple Subtitles state
     var downloadWithCc by remember { mutableStateOf(false) }
-    var selectedSubtitle by remember { mutableStateOf<YouTubeSubtitle?>(null) }
+    var selectedSubtitles by remember { mutableStateOf<List<YouTubeSubtitle>>(emptyList()) }
+
+    // Trim / Cut state
+    var trimEnabled by remember { mutableStateOf(false) }
+    var trimStartSec by remember { mutableLongStateOf(0L) }
+    var trimEndSec by remember { mutableLongStateOf(0L) }
+    var startTimeField by remember { mutableStateOf("00:00") }
+    var endTimeField by remember { mutableStateOf("00:00") }
+    var forceKeyframesAtCuts by remember { mutableStateOf(false) }
+
+    // Thumbnail embedding state
+    var embedThumbnail by remember { mutableStateOf(true) }
 
     // OTA Update state
     var isUpdatingEngine by remember { mutableStateOf(false) }
@@ -158,162 +179,58 @@ fun OnlineStreamScreen(
     }
 
     var selectedCategory by remember { mutableStateOf("ALL") }
-    val recentDownloads = remember { mutableStateListOf<RecentDownload>() }
     var pendingDownload by remember { mutableStateOf<PendingDownloadRequest?>(null) }
+    var queuedAfterNotifPerm by remember { mutableStateOf<DownloadJobRequest?>(null) }
 
-    fun resolvePrimaryTreePath(treeUri: Uri): File? {
-        return try {
-            val docId = DocumentsContract.getTreeDocumentId(treeUri)
-            if (docId.startsWith("primary:")) {
-                val rel = docId.removePrefix("primary:").trimStart('/')
-                if (rel.isEmpty()) Environment.getExternalStorageDirectory()
-                else File(Environment.getExternalStorageDirectory(), rel)
-            } else null
-        } catch (_: Exception) {
-            null
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val pendingJob = queuedAfterNotifPerm
+        queuedAfterNotifPerm = null
+        if (pendingJob != null) {
+            MediaDownloadService.enqueue(context, pendingJob)
+            Toast.makeText(context, "Background download started: ${pendingJob.title}", Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun saveFileToChosenFolder(
-        srcFile: File,
-        displayName: String,
-        isAudio: Boolean,
+    fun enqueueBackgroundDownload(
+        reqInfo: PendingDownloadRequest,
         folderChoice: SaveFolderChoice,
-        customTreeUri: Uri? = null,
-        subtitleFile: File? = null
-    ): String? {
-        val mime = if (isAudio) {
-            if (displayName.endsWith(".mp3", true)) "audio/mpeg" else "audio/mp4"
-        } else {
-            "video/mp4"
+        customTreeUri: Uri? = null
+    ) {
+        val job = DownloadJobRequest(
+            id = "job_${System.currentTimeMillis()}",
+            sourceUrl = reqInfo.sourceUrl,
+            directStreamUrl = reqInfo.directStreamUrl,
+            title = reqInfo.title,
+            isAudio = reqInfo.isAudio,
+            targetHeight = reqInfo.targetHeight,
+            audioFormat = reqInfo.audioFormat,
+            label = reqInfo.label,
+            formatId = reqInfo.formatId,
+            hasAudioInVideoFormat = reqInfo.hasAudioInVideoFormat,
+            selectedAudioTracks = reqInfo.selectedAudioTracks,
+            selectedSubtitles = reqInfo.selectedSubtitles,
+            embedThumbnail = reqInfo.embedThumbnail,
+            trimEnabled = reqInfo.trimEnabled,
+            trimStartSec = reqInfo.trimStartSec,
+            trimEndSec = reqInfo.trimEndSec,
+            totalDurationSec = reqInfo.totalDurationSec,
+            forceKeyframesAtCuts = reqInfo.forceKeyframesAtCuts,
+            folderChoice = folderChoice,
+            customTreeUriString = customTreeUri?.toString()
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            queuedAfterNotifPerm = job
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
         }
 
-        // Handle Custom SAF Folder
-        if (folderChoice == SaveFolderChoice.CUSTOM_TREE && customTreeUri != null) {
-            val resolvedDir = resolvePrimaryTreePath(customTreeUri)
-            if (resolvedDir != null && (resolvedDir.exists() || resolvedDir.mkdirs()) && resolvedDir.canWrite()) {
-                val dest = File(resolvedDir, displayName)
-                srcFile.copyTo(dest, overwrite = true)
-                if (subtitleFile != null && subtitleFile.exists()) {
-                    val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                    subtitleFile.copyTo(File(resolvedDir, subName), overwrite = true)
-                }
-                context.getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
-                    .edit().putString("custom_download_path", resolvedDir.absolutePath).apply()
-                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
-                return resolvedDir.name.ifBlank { "Custom Folder" }
-            }
-
-            // Fallback to SAF DocumentsContract write
-            return try {
-                val parentDocId = DocumentsContract.getTreeDocumentId(customTreeUri)
-                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(customTreeUri, parentDocId)
-                val createdUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, mime, displayName)
-                if (createdUri != null) {
-                    context.contentResolver.openOutputStream(createdUri)?.use { out ->
-                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
-                    }
-                    if (subtitleFile != null && subtitleFile.exists()) {
-                        val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                        val subUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, "application/x-subrip", subName)
-                        if (subUri != null) {
-                            context.contentResolver.openOutputStream(subUri)?.use { out ->
-                                subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
-                            }
-                        }
-                    }
-                    "Custom Folder"
-                } else null
-            } catch (e: Exception) {
-                Log.w("OnlineStream", "SAF save error: ${e.message}")
-                null
-            }
-        }
-
-        // Single preset folder — NEVER duplicate to a second folder!
-        val relPath = when (folderChoice) {
-            SaveFolderChoice.MEDIA_XPLAYER -> if (isAudio) "Music/XPlayer" else "Movies/XPlayer"
-            SaveFolderChoice.DOWNLOADS_XPLAYER -> "Download/XPlayer"
-            SaveFolderChoice.DOWNLOADS_ROOT -> "Download"
-            SaveFolderChoice.CUSTOM_TREE -> "Download/XPlayer"
-        }
-
-        return try {
-            val targetDir = when (folderChoice) {
-                SaveFolderChoice.MEDIA_XPLAYER -> File(
-                    Environment.getExternalStoragePublicDirectory(
-                        if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-                    ),
-                    "XPlayer"
-                )
-                SaveFolderChoice.DOWNLOADS_XPLAYER -> File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "XPlayer"
-                )
-                SaveFolderChoice.DOWNLOADS_ROOT -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                SaveFolderChoice.CUSTOM_TREE -> File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "XPlayer"
-                )
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
-            ) {
-                val collection = when (folderChoice) {
-                    SaveFolderChoice.DOWNLOADS_XPLAYER, SaveFolderChoice.DOWNLOADS_ROOT ->
-                        MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    else -> if (isAudio) {
-                        MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    } else {
-                        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    }
-                }
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(collection, values)
-                if (uri != null) {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
-                    }
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    context.contentResolver.update(uri, values, null, null)
-
-                    if (subtitleFile != null && subtitleFile.exists()) {
-                        val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                        val subValues = ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, subName)
-                            put(MediaStore.MediaColumns.MIME_TYPE, "application/x-subrip")
-                            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                        }
-                        context.contentResolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), subValues)?.let { subUri ->
-                            context.contentResolver.openOutputStream(subUri)?.use { out ->
-                                subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
-                            }
-                        }
-                    }
-                    return relPath
-                }
-            }
-
-            if (!targetDir.exists()) targetDir.mkdirs()
-            val dest = File(targetDir, displayName)
-            srcFile.copyTo(dest, overwrite = true)
-            if (subtitleFile != null && subtitleFile.exists()) {
-                val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                subtitleFile.copyTo(File(targetDir, subName), overwrite = true)
-            }
-            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
-            relPath
-        } catch (e: Exception) {
-            Log.w("OnlineStream", "Saving media error: ${e.message}")
-            null
-        }
+        MediaDownloadService.enqueue(context, job)
+        Toast.makeText(context, "Downloading in background (check notification bar)", Toast.LENGTH_SHORT).show()
     }
 
     fun pasteFromClipboard() {
@@ -341,7 +258,11 @@ fun OnlineStreamScreen(
         errorMessage = null
         analyzedItem = null
         downloadWithCc = false
-        selectedSubtitle = null
+        selectedSubtitles = emptyList()
+        selectedAudioTracks = emptyList()
+        trimEnabled = false
+        forceKeyframesAtCuts = false
+        embedThumbnail = true
 
         coroutineScope.launch(Dispatchers.IO) {
             try {
@@ -350,8 +271,18 @@ fun OnlineStreamScreen(
                     isAnalyzing = false
                     analyzedItem = item
                     if (item.subtitles.isNotEmpty()) {
-                        selectedSubtitle = item.subtitles.first()
+                        selectedSubtitles = listOf(item.subtitles.first())
                     }
+                    if (item.dubbedAudioTracks.isNotEmpty()) {
+                        val defaultTrack = item.dubbedAudioTracks.firstOrNull { it.isOriginal }
+                            ?: item.dubbedAudioTracks.first()
+                        selectedAudioTracks = listOf(defaultTrack)
+                    }
+                    val totalSec = (item.durationMs / 1000L).coerceAtLeast(0L)
+                    trimStartSec = 0L
+                    trimEndSec = totalSec
+                    startTimeField = formatDurationLabel(0L)
+                    endTimeField = formatDurationLabel(totalSec)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -378,247 +309,6 @@ fun OnlineStreamScreen(
         }
     }
 
-    fun startDownload(
-        reqInfo: PendingDownloadRequest,
-        folderChoice: SaveFolderChoice,
-        customTreeUri: Uri? = null
-    ) {
-        val sourceUrl = reqInfo.sourceUrl
-        val directStreamUrl = reqInfo.directStreamUrl
-        val title = reqInfo.title
-        val isAudio = reqInfo.isAudio
-        val targetHeight = reqInfo.targetHeight
-        val audioFormat = reqInfo.audioFormat
-        val label = reqInfo.label
-        val formatId = reqInfo.formatId
-        val hasAudioInVideoFormat = reqInfo.hasAudioInVideoFormat
-        val subtitleToDownload = reqInfo.subtitleToDownload
-
-        if (isDownloading) {
-            Toast.makeText(context, "A download is already running. Please wait.", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val sanitizedBase = title
-            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            .trim()
-            .take(55)
-            .ifBlank { "XPlayer_${System.currentTimeMillis()}" }
-        val ext = if (isAudio) (if (audioFormat.contains("mp3", true)) "mp3" else "m4a") else "mp4"
-        val fileName = "$sanitizedBase.$ext"
-
-        isDownloading = true
-        downloadPercent = 0f
-        downloadProgressText = "Preparing..."
-        downloadingTitle = if (subtitleToDownload != null && !isAudio) {
-            "$title ($label + CC)"
-        } else {
-            "$title ($label)"
-        }
-
-        recentDownloads.add(0, RecentDownload(title = title, format = label, status = "Downloading..."))
-        Toast.makeText(context, "Download started: $fileName", Toast.LENGTH_SHORT).show()
-
-        coroutineScope.launch(Dispatchers.IO) {
-            val tempRoot = File(context.cacheDir, "xplayer_downloads").apply { if (!exists()) mkdirs() }
-            val jobDir = File(tempRoot, "job_${System.currentTimeMillis()}").apply { mkdirs() }
-            var lastErrorMsg = ""
-
-            try {
-                ExtractionEngine.ensureInitialized(context)
-
-                val targetUrl = sourceUrl.ifBlank { directStreamUrl }
-                var downloadedMediaFile: File? = null
-                var downloadedSubFile: File? = null
-
-                // 1. Primary native yt-dlp + FFmpeg execution inside isolated jobDir
-                try {
-                    val request = YoutubeDLRequest(targetUrl).apply {
-                        addOption("-o", "${jobDir.absolutePath}/media.%(ext)s")
-                        addOption("--no-mtime")
-                        addOption("--no-playlist")
-                        addOption("--socket-timeout", "30")
-                        addOption("--retries", "3")
-                        addOption("--fragment-retries", "3")
-                        addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                        addOption("--no-check-certificates")
-                        addOption("--geo-bypass")
-
-                        if (isAudio) {
-                            addOption("-x")
-                            val targetAudioExt = if (audioFormat.contains("mp3", true)) "mp3" else "m4a"
-                            addOption("--audio-format", targetAudioExt)
-                            addOption("--audio-quality", "0")
-                            if (formatId.isNotBlank() && !formatId.equals("mp3", true) && !formatId.equals("m4a", true)) {
-                                addOption("-f", "$formatId/bestaudio/best")
-                            } else {
-                                addOption("-f", "bestaudio/best")
-                            }
-                        } else {
-                            val formatExpr = when {
-                                formatId.isNotBlank() && hasAudioInVideoFormat ->
-                                    "$formatId/best[height<=$targetHeight]/best"
-                                formatId.isNotBlank() && !hasAudioInVideoFormat ->
-                                    "$formatId+bestaudio[ext=m4a]/$formatId+bestaudio/bestvideo[height<=$targetHeight]+bestaudio/best[height<=$targetHeight]/best"
-                                targetHeight > 0 ->
-                                    "bestvideo[height<=$targetHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$targetHeight]+bestaudio/best[height<=$targetHeight]/best"
-                                else ->
-                                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-                            }
-                            addOption("-f", formatExpr)
-                            addOption("--merge-output-format", "mp4")
-
-                            if (subtitleToDownload != null) {
-                                addOption("--write-subs")
-                                addOption("--write-auto-subs")
-                                addOption("--sub-langs", subtitleToDownload.languageCode)
-                                addOption("--convert-subs", "srt")
-                                addOption("--embed-subs")
-                            }
-                        }
-                    }
-
-                    YoutubeDL.getInstance().execute(request, "dl_${System.currentTimeMillis()}") { progress, _, line ->
-                        if (!line.isNullOrBlank() && line.contains("ERROR:", ignoreCase = true)) {
-                            lastErrorMsg = line.substringAfter("ERROR:").trim()
-                        }
-                        coroutineScope.launch(Dispatchers.Main) {
-                            if (progress >= 0f) {
-                                downloadPercent = (progress / 100f).coerceIn(0f, 1f)
-                            }
-                            val speedPart = if (!line.isNullOrBlank() && line.contains("at")) {
-                                " at " + line.substringAfter("at").substringBefore("ETA").trim()
-                            } else ""
-                            downloadProgressText = if (progress >= 0f) {
-                                "${progress.toInt()}%$speedPart"
-                            } else {
-                                "Processing with FFmpeg..."
-                            }
-                        }
-                    }
-
-                    val produced = jobDir.listFiles()?.toList().orEmpty()
-                    downloadedMediaFile = produced.firstOrNull { f ->
-                        f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("mp4", "mkv", "webm", "m4a", "mp3", "opus")
-                    }
-                    downloadedSubFile = produced.firstOrNull { f ->
-                        f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("srt", "vtt")
-                    }
-                } catch (ytdlError: Throwable) {
-                    Log.w("OnlineStream", "yt-dlp download note: ${ytdlError.message}")
-                    if (lastErrorMsg.isBlank()) {
-                        lastErrorMsg = ytdlError.message ?: "yt-dlp failed"
-                    }
-
-                    // 2. Direct progressive HTTP stream fallback (never try to save .m3u8/.mpd playlists as .mp4)
-                    val isDirectProgressive = directStreamUrl.startsWith("http") &&
-                        !directStreamUrl.contains(".m3u8") &&
-                        !directStreamUrl.contains(".mpd") &&
-                        (isAudio || hasAudioInVideoFormat)
-
-                    if (isDirectProgressive) {
-                        withContext(Dispatchers.Main) {
-                            downloadProgressText = "Downloading direct stream..."
-                        }
-                        val fallbackFile = File(jobDir, "media.$ext")
-                        val client = OkHttpClient.Builder()
-                            .connectTimeout(20, TimeUnit.SECONDS)
-                            .readTimeout(60, TimeUnit.SECONDS)
-                            .followRedirects(true)
-                            .build()
-                        val req = Request.Builder()
-                            .url(directStreamUrl)
-                            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                            .build()
-                        client.newCall(req).execute().use { resp ->
-                            if (resp.isSuccessful && resp.body != null) {
-                                val body = resp.body!!
-                                val totalBytes = body.contentLength()
-                                var bytesCopied = 0L
-                                body.byteStream().use { input ->
-                                    fallbackFile.outputStream().use { output ->
-                                        val buffer = ByteArray(32 * 1024)
-                                        var read = input.read(buffer)
-                                        while (read != -1) {
-                                            output.write(buffer, 0, read)
-                                            bytesCopied += read
-                                            if (totalBytes > 0L) {
-                                                val p = bytesCopied.toFloat() / totalBytes
-                                                withContext(Dispatchers.Main) {
-                                                    downloadPercent = p.coerceIn(0f, 1f)
-                                                    downloadProgressText = "${(p * 100).toInt()}% (${bytesCopied / (1024 * 1024)} MB)"
-                                                }
-                                            }
-                                            read = input.read(buffer)
-                                        }
-                                    }
-                                }
-                                if (fallbackFile.exists() && fallbackFile.length() > 0L) {
-                                    downloadedMediaFile = fallbackFile
-                                }
-                            } else {
-                                lastErrorMsg = "HTTP ${resp.code}"
-                            }
-                        }
-                    }
-                }
-
-                val mediaFile = downloadedMediaFile
-                val subFile = downloadedSubFile
-                if (mediaFile != null && mediaFile.exists() && mediaFile.length() > 0L) {
-                    val actualExt = mediaFile.extension.ifBlank { ext }
-                    val finalName = "$sanitizedBase.$actualExt"
-                    val savedLocation = saveFileToChosenFolder(
-                        srcFile = mediaFile,
-                        displayName = finalName,
-                        isAudio = isAudio,
-                        folderChoice = folderChoice,
-                        customTreeUri = customTreeUri,
-                        subtitleFile = subFile
-                    )
-                    withContext(Dispatchers.Main) {
-                        isDownloading = false
-                        downloadPercent = 1f
-                        if (savedLocation != null) {
-                            val subNote = if (subFile != null || (subtitleToDownload != null && !isAudio)) " (with CC)" else ""
-                            if (recentDownloads.isNotEmpty()) {
-                                recentDownloads[0] = recentDownloads[0].copy(
-                                    status = "Saved to $savedLocation$subNote",
-                                    isSuccess = true
-                                )
-                            }
-                            Toast.makeText(context, "Saved to $savedLocation: $finalName", Toast.LENGTH_LONG).show()
-                        } else {
-                            if (recentDownloads.isNotEmpty()) {
-                                recentDownloads[0] = recentDownloads[0].copy(status = "Failed saving to storage")
-                            }
-                            Toast.makeText(context, "Could not save file to public storage", Toast.LENGTH_LONG).show()
-                        }
-                    }
-                } else {
-                    withContext(Dispatchers.Main) {
-                        isDownloading = false
-                        val reason = lastErrorMsg.ifBlank { "Network or extraction error. Try OTA Update." }
-                        if (recentDownloads.isNotEmpty()) {
-                            recentDownloads[0] = recentDownloads[0].copy(status = "Failed: $reason")
-                        }
-                        Toast.makeText(context, "Download failed: $reason", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    isDownloading = false
-                    if (recentDownloads.isNotEmpty()) {
-                        recentDownloads[0] = recentDownloads[0].copy(status = "Error: ${e.message}")
-                    }
-                    Toast.makeText(context, "Download error: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                jobDir.deleteRecursively()
-            }
-        }
-    }
-
     val customFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
@@ -631,7 +321,7 @@ fun OnlineStreamScreen(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
-            startDownload(req, SaveFolderChoice.CUSTOM_TREE, treeUri)
+            enqueueBackgroundDownload(req, SaveFolderChoice.CUSTOM_TREE, treeUri)
         }
     }
 
@@ -659,7 +349,7 @@ fun OnlineStreamScreen(
                                 .fillMaxWidth()
                                 .clickable {
                                     pendingDownload = null
-                                    startDownload(req, choice)
+                                    enqueueBackgroundDownload(req, choice)
                                 }
                         ) {
                             Text(
@@ -814,7 +504,7 @@ fun OnlineStreamScreen(
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = "yt-dlp ($engineVersionText) + FFmpeg • Exact sizes & CC subtitle support",
+                        text = "yt-dlp ($engineVersionText) + FFmpeg • Multi-audio, Trim, CC & Cover Art",
                         fontSize = 12.sp,
                         color = palette.textSecondary,
                         modifier = Modifier.padding(top = 2.dp)
@@ -965,8 +655,9 @@ fun OnlineStreamScreen(
                 }
             }
 
-            // Active Download Card
-            if (isDownloading) {
+            // Active Background Download Card
+            if (serviceState.isDownloading && serviceState.activeJob != null) {
+                val activeJob = serviceState.activeJob!!
                 item {
                     Box(
                         modifier = Modifier
@@ -984,7 +675,8 @@ fun OnlineStreamScreen(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
@@ -992,21 +684,35 @@ fun OnlineStreamScreen(
                                         strokeWidth = 2.dp
                                     )
                                     Text(
-                                        text = "Downloading...",
+                                        text = if (serviceState.queuedCount > 0) {
+                                            "Downloading (+${serviceState.queuedCount} queued)"
+                                        } else {
+                                            "Downloading in background"
+                                        },
                                         color = palette.textPrimary,
                                         fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Text(
-                                    text = downloadProgressText,
-                                    color = palette.accent,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0x28F43F5E),
+                                    border = BorderStroke(1.dp, Color(0x66F43F5E)),
+                                    modifier = Modifier.clickable { MediaDownloadService.cancelActive(context) }
+                                ) {
+                                    Text(
+                                        text = "Cancel",
+                                        color = Color(0xFFF43F5E),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                             LinearProgressIndicator(
-                                progress = { downloadPercent },
+                                progress = { serviceState.progressPercent },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(6.dp)
@@ -1014,13 +720,27 @@ fun OnlineStreamScreen(
                                 color = palette.accent,
                                 trackColor = palette.outlineVariant
                             )
-                            Text(
-                                text = downloadingTitle,
-                                color = palette.textSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${activeJob.title} (${MediaDownloadService.buildFeatureBadge(activeJob)})",
+                                    color = palette.textSecondary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = serviceState.progressText,
+                                    color = palette.accent,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -1039,7 +759,7 @@ fun OnlineStreamScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "Extracting formats, sizes & captions...",
+                                text = "Extracting streams, dubbed audio, chapters & captions...",
                                 color = palette.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -1079,6 +799,16 @@ fun OnlineStreamScreen(
             item {
                 AnimatedVisibility(visible = analyzedItem != null && !isAnalyzing) {
                     analyzedItem?.let { item ->
+                        val totalDurationSec = (item.durationMs / 1000L).coerceAtLeast(0L)
+                        val defaultMergeAudio = item.audioQualities.firstOrNull { it.isOriginal && it.format == "M4A" }
+                            ?: item.audioQualities.firstOrNull { it.format == "M4A" }
+                            ?: item.audioQualities.firstOrNull()
+                        val defaultAudioSize = defaultMergeAudio?.approximateSizeBytes ?: 0L
+                        val selectedAudioSize = selectedAudioTracks.sumOf { it.approximateSizeBytes }
+                        val trimRatio = if (trimEnabled && totalDurationSec > 0L && trimEndSec > trimStartSec) {
+                            (trimEndSec - trimStartSec).toDouble() / totalDurationSec.toDouble()
+                        } else 1.0
+
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1102,9 +832,24 @@ fun OnlineStreamScreen(
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
                                         )
+                                        if (item.hasMultiAudio) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopStart)
+                                                    .padding(8.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(Color(0xCC6366F1))
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${item.dubbedAudioTracks.size} Audio Languages",
+                                                    color = Color.White,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                         if (item.durationMs > 0L) {
-                                            val m = item.durationMs / 1000 / 60
-                                            val s = (item.durationMs / 1000) % 60
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomEnd)
@@ -1114,7 +859,7 @@ fun OnlineStreamScreen(
                                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                                             ) {
                                                 Text(
-                                                    text = String.format("%02d:%02d", m, s),
+                                                    text = formatDurationLabel(totalDurationSec),
                                                     color = Color.White,
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold
@@ -1142,7 +887,127 @@ fun OnlineStreamScreen(
                                     )
                                 }
 
-                                // Closed Captions (CC) Download Option when subtitles exist
+                                // 1. Dubbed / Multi-Audio Track Picker
+                                if (item.dubbedAudioTracks.isNotEmpty()) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(palette.surfaceContainerHigh)
+                                            .border(
+                                                1.dp,
+                                                if (selectedAudioTracks.size > 1) palette.accent else palette.outlineVariant,
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = NovaIcons.Language,
+                                                    contentDescription = null,
+                                                    tint = palette.accent,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = if (item.hasMultiAudio) {
+                                                            "Audio Languages (${selectedAudioTracks.size}/${item.dubbedAudioTracks.size})"
+                                                        } else {
+                                                            "Audio Language"
+                                                        },
+                                                        color = palette.textPrimary,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                    Text(
+                                                        text = if (item.hasMultiAudio) {
+                                                            "Pick 1 or multiple dubs • Switch track while playing"
+                                                        } else {
+                                                            "Audio track language included in video"
+                                                        },
+                                                        color = palette.textSecondary,
+                                                        fontSize = 11.sp
+                                                    )
+                                                }
+                                            }
+                                            if (item.dubbedAudioTracks.size > 1) {
+                                                val allSelected = selectedAudioTracks.size == item.dubbedAudioTracks.size
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = if (allSelected) palette.primaryContainer else palette.card,
+                                                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.6f)),
+                                                    modifier = Modifier.clickable {
+                                                        selectedAudioTracks = if (allSelected) {
+                                                            listOf(
+                                                                item.dubbedAudioTracks.firstOrNull { it.isOriginal }
+                                                                    ?: item.dubbedAudioTracks.first()
+                                                            )
+                                                        } else {
+                                                            item.dubbedAudioTracks
+                                                        }
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        text = if (allSelected) "Original Only" else "Select All",
+                                                        color = palette.accent,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            items(item.dubbedAudioTracks) { track ->
+                                                val isSel = selectedAudioTracks.any {
+                                                    it.languageCode.equals(track.languageCode, ignoreCase = true)
+                                                }
+                                                val mb = if (track.approximateSizeBytes > 0L) {
+                                                    String.format(Locale.US, " (%.1f MB)", track.approximateSizeBytes / (1024.0 * 1024.0))
+                                                } else ""
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (isSel) palette.primaryContainer else palette.card,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isSel) palette.accent else palette.outlineVariant
+                                                    ),
+                                                    modifier = Modifier.clickable {
+                                                        selectedAudioTracks = if (isSel) {
+                                                            val remaining = selectedAudioTracks.filterNot {
+                                                                it.languageCode.equals(track.languageCode, ignoreCase = true)
+                                                            }
+                                                            remaining.ifEmpty { listOf(track) }
+                                                        } else {
+                                                            selectedAudioTracks + track
+                                                        }
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        text = "${track.languageLabel}$mb",
+                                                        color = if (isSel) palette.onPrimaryContainer else palette.textSecondary,
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2. Closed Captions (CC) Multi-Language Selector
                                 if (item.subtitles.isNotEmpty()) {
                                     Column(
                                         modifier = Modifier
@@ -1170,29 +1035,41 @@ fun OnlineStreamScreen(
                                                     fontWeight = FontWeight.SemiBold
                                                 )
                                                 Text(
-                                                    text = "Embeds CC in MP4 & saves .srt file",
+                                                    text = "Select 1 or more CC languages • Embedded in video",
                                                     color = palette.textSecondary,
                                                     fontSize = 11.sp
                                                 )
                                             }
                                             Switch(
                                                 checked = downloadWithCc,
-                                                onCheckedChange = { downloadWithCc = it }
+                                                onCheckedChange = {
+                                                    downloadWithCc = it
+                                                    if (it && selectedSubtitles.isEmpty() && item.subtitles.isNotEmpty()) {
+                                                        selectedSubtitles = listOf(item.subtitles.first())
+                                                    }
+                                                }
                                             )
                                         }
 
                                         if (downloadWithCc) {
                                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 items(item.subtitles) { sub ->
-                                                    val isSel = selectedSubtitle?.languageCode == sub.languageCode
+                                                    val isSel = selectedSubtitles.any { it.languageCode == sub.languageCode }
                                                     Surface(
                                                         shape = RoundedCornerShape(10.dp),
                                                         color = if (isSel) palette.primaryContainer else palette.card,
-                                                        border = androidx.compose.foundation.BorderStroke(
+                                                        border = BorderStroke(
                                                             1.dp,
                                                             if (isSel) palette.accent else palette.outlineVariant
                                                         ),
-                                                        modifier = Modifier.clickable { selectedSubtitle = sub }
+                                                        modifier = Modifier.clickable {
+                                                            selectedSubtitles = if (isSel) {
+                                                                val remaining = selectedSubtitles.filterNot { it.languageCode == sub.languageCode }
+                                                                remaining.ifEmpty { listOf(sub) }
+                                                            } else {
+                                                                selectedSubtitles + sub
+                                                            }
+                                                        }
                                                     ) {
                                                         Text(
                                                             text = sub.language,
@@ -1208,6 +1085,237 @@ fun OnlineStreamScreen(
                                     }
                                 }
 
+                                // 3. Trim / Cut Favorite Segment Option
+                                if (totalDurationSec >= 2L) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(palette.surfaceContainerHigh)
+                                            .border(
+                                                1.dp,
+                                                if (trimEnabled) palette.accent else palette.outlineVariant,
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = NovaIcons.ContentCut,
+                                                    contentDescription = null,
+                                                    tint = palette.accent,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = "Trim / Cut Favorite Part",
+                                                        color = palette.textPrimary,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                    Text(
+                                                        text = if (trimEnabled) {
+                                                            val clipSec = (trimEndSec - trimStartSec).coerceAtLeast(1L)
+                                                            "Clip: ${formatDurationLabel(trimStartSec)} → ${formatDurationLabel(trimEndSec)} (${formatDurationLabel(clipSec)})"
+                                                        } else {
+                                                            "Download full video or cut a specific clip"
+                                                        },
+                                                        color = if (trimEnabled) palette.accent else palette.textSecondary,
+                                                        fontSize = 11.sp
+                                                    )
+                                                }
+                                            }
+                                            Switch(
+                                                checked = trimEnabled,
+                                                onCheckedChange = { enabled ->
+                                                    trimEnabled = enabled
+                                                    if (enabled && trimEndSec <= trimStartSec) {
+                                                        trimStartSec = 0L
+                                                        trimEndSec = totalDurationSec
+                                                        startTimeField = formatDurationLabel(0L)
+                                                        endTimeField = formatDurationLabel(totalDurationSec)
+                                                    }
+                                                }
+                                            )
+                                        }
+
+                                        if (trimEnabled) {
+                                            RangeSlider(
+                                                value = trimStartSec.toFloat()..trimEndSec.toFloat(),
+                                                onValueChange = { range ->
+                                                    val s = range.start.toLong().coerceIn(0L, (totalDurationSec - 1L).coerceAtLeast(0L))
+                                                    val e = range.endInclusive.toLong().coerceIn((s + 1L).coerceAtMost(totalDurationSec), totalDurationSec)
+                                                    trimStartSec = s
+                                                    trimEndSec = e
+                                                    startTimeField = formatDurationLabel(s)
+                                                    endTimeField = formatDurationLabel(e)
+                                                },
+                                                valueRange = 0f..totalDurationSec.toFloat(),
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = palette.accent,
+                                                    activeTrackColor = palette.accent,
+                                                    inactiveTrackColor = palette.outlineVariant
+                                                )
+                                            )
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = startTimeField,
+                                                    onValueChange = { txt ->
+                                                        startTimeField = txt
+                                                        parseTimestampInput(txt)?.let { sec ->
+                                                            if (sec in 0L until trimEndSec) {
+                                                                trimStartSec = sec
+                                                            }
+                                                        }
+                                                    },
+                                                    label = { Text("Start (MM:SS)", fontSize = 10.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f),
+                                                    textStyle = TextStyle(fontSize = 13.sp, color = palette.textPrimary)
+                                                )
+                                                OutlinedTextField(
+                                                    value = endTimeField,
+                                                    onValueChange = { txt ->
+                                                        endTimeField = txt
+                                                        parseTimestampInput(txt)?.let { sec ->
+                                                            if (sec in (trimStartSec + 1L)..totalDurationSec) {
+                                                                trimEndSec = sec
+                                                            }
+                                                        }
+                                                    },
+                                                    label = { Text("End (MM:SS)", fontSize = 10.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f),
+                                                    textStyle = TextStyle(fontSize = 13.sp, color = palette.textPrimary)
+                                                )
+                                            }
+
+                                            if (item.chapters.isNotEmpty()) {
+                                                Text(
+                                                    text = "Quick Chapters",
+                                                    color = palette.textSecondary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    items(item.chapters) { ch ->
+                                                        val chSelected = trimStartSec == ch.startSec && trimEndSec == ch.endSec.coerceAtMost(totalDurationSec)
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = if (chSelected) palette.primaryContainer else palette.card,
+                                                            border = BorderStroke(
+                                                                1.dp,
+                                                                if (chSelected) palette.accent else palette.outlineVariant
+                                                            ),
+                                                            modifier = Modifier.clickable {
+                                                                val s = ch.startSec.coerceIn(0L, (totalDurationSec - 1L).coerceAtLeast(0L))
+                                                                val e = ch.endSec.coerceIn((s + 1L).coerceAtMost(totalDurationSec), totalDurationSec)
+                                                                trimStartSec = s
+                                                                trimEndSec = e
+                                                                startTimeField = formatDurationLabel(s)
+                                                                endTimeField = formatDurationLabel(e)
+                                                            }
+                                                        ) {
+                                                            Text(
+                                                                text = "${ch.title} (${formatDurationLabel(ch.startSec)})",
+                                                                color = if (chSelected) palette.onPrimaryContainer else palette.textSecondary,
+                                                                fontSize = 11.sp,
+                                                                maxLines = 1,
+                                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "Frame-accurate cut",
+                                                        color = palette.textPrimary,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                    Text(
+                                                        text = "Exact start/end timestamp (takes longer)",
+                                                        color = palette.textSecondary,
+                                                        fontSize = 10.5.sp
+                                                    )
+                                                }
+                                                Checkbox(
+                                                    checked = forceKeyframesAtCuts,
+                                                    onCheckedChange = { forceKeyframesAtCuts = it }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 4. Embed Video Thumbnail Option
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(palette.surfaceContainerHigh)
+                                        .border(
+                                            1.dp,
+                                            if (embedThumbnail) palette.accent.copy(alpha = 0.5f) else palette.outlineVariant,
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = NovaIcons.Image,
+                                            contentDescription = null,
+                                            tint = palette.accent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column {
+                                            Text(
+                                                text = "Download with Thumbnail Cover",
+                                                color = palette.textPrimary,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "Embeds thumbnail art directly in MP4/M4A/MP3",
+                                                color = palette.textSecondary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                                    Switch(
+                                        checked = embedThumbnail,
+                                        onCheckedChange = { embedThumbnail = it }
+                                    )
+                                }
+
                                 // Stream Filter Tabs
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1216,7 +1324,7 @@ fun OnlineStreamScreen(
                                     listOf(
                                         "ALL" to "All Streams",
                                         "VIDEO" to "Video Only",
-                                        "AUDIO" to "Audio Only"
+                                        "AUDIO" to "Audio / Dubs"
                                     ).forEach { (catId, catLabel) ->
                                         val isSelected = selectedCategory == catId
                                         Box(
@@ -1246,12 +1354,28 @@ fun OnlineStreamScreen(
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (selectedCategory == "ALL" || selectedCategory == "VIDEO") {
                                         item.videoQualities.forEach { vq ->
+                                            val rawAdjustedBytes = when {
+                                                selectedAudioTracks.isNotEmpty() && !vq.hasAudio && vq.approximateSizeBytes > 0L ->
+                                                    (vq.approximateSizeBytes - defaultAudioSize + selectedAudioSize).coerceAtLeast(selectedAudioSize)
+                                                selectedAudioTracks.size > 1 && vq.approximateSizeBytes > 0L ->
+                                                    vq.approximateSizeBytes + selectedAudioSize
+                                                else -> vq.approximateSizeBytes
+                                            }
+                                            val displayedBytes = if (trimEnabled && rawAdjustedBytes > 0L && trimRatio < 1.0) {
+                                                (rawAdjustedBytes * trimRatio).toLong().coerceAtLeast(100_000L)
+                                            } else rawAdjustedBytes
+
+                                            val containerBadge = if (selectedAudioTracks.size > 1 && selectedAudioTracks.any {
+                                                    it.format.equals("OPUS", true) || it.acodec.contains("opus", true)
+                                                }
+                                            ) "MKV" else vq.format
+
                                             StreamOptionRow(
                                                 palette = palette,
                                                 label = vq.qualityLabel,
-                                                format = vq.format,
-                                                sizeBytes = vq.approximateSizeBytes,
-                                                isExactSize = vq.isExactSize,
+                                                format = containerBadge,
+                                                sizeBytes = displayedBytes,
+                                                isExactSize = vq.isExactSize && !trimEnabled && selectedAudioTracks.size <= 1,
                                                 isAudio = false,
                                                 onPlay = { onPlayStream(vq.streamUrl, item.title) },
                                                 onDownload = {
@@ -1265,7 +1389,14 @@ fun OnlineStreamScreen(
                                                         label = vq.qualityLabel,
                                                         formatId = vq.formatId,
                                                         hasAudioInVideoFormat = vq.hasAudio,
-                                                        subtitleToDownload = if (downloadWithCc) selectedSubtitle else null
+                                                        selectedAudioTracks = selectedAudioTracks,
+                                                        selectedSubtitles = if (downloadWithCc) selectedSubtitles else emptyList(),
+                                                        embedThumbnail = embedThumbnail,
+                                                        trimEnabled = trimEnabled,
+                                                        trimStartSec = trimStartSec,
+                                                        trimEndSec = trimEndSec,
+                                                        totalDurationSec = totalDurationSec,
+                                                        forceKeyframesAtCuts = forceKeyframesAtCuts
                                                     )
                                                 }
                                             )
@@ -1275,26 +1406,39 @@ fun OnlineStreamScreen(
                                     if (selectedCategory == "ALL" || selectedCategory == "AUDIO") {
                                         item.audioQualities.forEach { aq ->
                                             val ext = if (aq.format.contains("mp3", true)) "mp3" else "m4a"
+                                            val displayedBytes = if (trimEnabled && aq.approximateSizeBytes > 0L && trimRatio < 1.0) {
+                                                (aq.approximateSizeBytes * trimRatio).toLong().coerceAtLeast(50_000L)
+                                            } else aq.approximateSizeBytes
+
                                             StreamOptionRow(
                                                 palette = palette,
                                                 label = aq.qualityLabel,
                                                 format = aq.format,
-                                                sizeBytes = aq.approximateSizeBytes,
-                                                isExactSize = aq.isExactSize,
+                                                sizeBytes = displayedBytes,
+                                                isExactSize = aq.isExactSize && !trimEnabled,
                                                 isAudio = true,
-                                                onPlay = { onPlayStream(aq.streamUrl, "${item.title} (Audio)") },
+                                                onPlay = { onPlayStream(aq.streamUrl, "${item.title} (${aq.languageLabel.ifBlank { "Audio" }})") },
                                                 onDownload = {
                                                     pendingDownload = PendingDownloadRequest(
                                                         sourceUrl = item.sourceUrl,
                                                         directStreamUrl = aq.streamUrl,
-                                                        title = item.title,
+                                                        title = if (aq.languageLabel.isNotBlank() && item.hasMultiAudio) {
+                                                            "${item.title} [${aq.languageLabel.substringBefore(" (")}]"
+                                                        } else item.title,
                                                         isAudio = true,
                                                         targetHeight = 0,
                                                         audioFormat = ext,
                                                         label = aq.qualityLabel,
                                                         formatId = aq.formatId,
                                                         hasAudioInVideoFormat = true,
-                                                        subtitleToDownload = null
+                                                        selectedAudioTracks = listOf(aq),
+                                                        selectedSubtitles = emptyList(),
+                                                        embedThumbnail = embedThumbnail,
+                                                        trimEnabled = trimEnabled,
+                                                        trimStartSec = trimStartSec,
+                                                        trimEndSec = trimEndSec,
+                                                        totalDurationSec = totalDurationSec,
+                                                        forceKeyframesAtCuts = forceKeyframesAtCuts
                                                     )
                                                 }
                                             )
@@ -1308,7 +1452,7 @@ fun OnlineStreamScreen(
             }
 
             // Recent Downloads Card
-            if (recentDownloads.isNotEmpty()) {
+            if (serviceState.recentDownloads.isNotEmpty()) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -1318,13 +1462,16 @@ fun OnlineStreamScreen(
                             color = palette.textSecondary,
                             letterSpacing = 0.8.sp
                         )
-                        recentDownloads.forEach { rd ->
+                        serviceState.recentDownloads.forEach { rd ->
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(palette.card)
                                     .border(1.dp, palette.outlineVariant, RoundedCornerShape(14.dp))
+                                    .clickable(enabled = rd.isSuccess && !rd.savedUriString.isNullOrBlank()) {
+                                        rd.savedUriString?.let { onPlayStream(it, rd.title) }
+                                    }
                                     .padding(12.dp)
                             ) {
                                 Row(
@@ -1348,7 +1495,7 @@ fun OnlineStreamScreen(
                                         )
                                     }
                                     Icon(
-                                        imageVector = if (rd.isSuccess) NovaIcons.DownloadDone else NovaIcons.Download,
+                                        imageVector = if (rd.isSuccess) NovaIcons.PlayArrow else NovaIcons.Download,
                                         contentDescription = null,
                                         tint = if (rd.isSuccess) Color(0xFF10B981) else palette.accent,
                                         modifier = Modifier.size(18.dp)
@@ -1404,7 +1551,10 @@ fun StreamOptionRow(
                         text = label,
                         color = palette.textPrimary,
                         fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     Box(
                         modifier = Modifier

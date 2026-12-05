@@ -17,8 +17,8 @@ android {
         applicationId = "com.zaswix.xplayer"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.5.2"
+        versionCode = 9
+        versionName = "1.6.0"
 
         ndk {
             abiFilters.clear()

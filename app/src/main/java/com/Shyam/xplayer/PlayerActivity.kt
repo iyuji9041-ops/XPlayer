@@ -565,10 +565,16 @@ class PlayerActivity : AppCompatActivity() {
                     vlcPlayer?.let { player ->
                         val tracks = player.audioTracks
                         if (tracks != null && tracks.isNotEmpty()) {
+                            val currentId = player.audioTrack
+                            val checkedIdx = tracks.indexOfFirst { it.id == currentId }
                             val trackNames = tracks.map { it.name }.toTypedArray()
                             val dialog = AlertDialog.Builder(this)
                                 .setTitle("Select Audio Track")
-                                .setItems(trackNames) { _, which -> player.setAudioTrack(tracks[which].id) }
+                                .setSingleChoiceItems(trackNames, checkedIdx) { dlg, which ->
+                                    player.setAudioTrack(tracks[which].id)
+                                    Toast.makeText(this, "Audio: ${tracks[which].name}", Toast.LENGTH_SHORT).show()
+                                    dlg.dismiss()
+                                }
                                 .create()
                             dialog.show()
                             applyFlatGlassStyle(dialog)
@@ -581,10 +587,16 @@ class PlayerActivity : AppCompatActivity() {
                     vlcPlayer?.let { player ->
                         val tracks = player.spuTracks
                         if (tracks != null && tracks.isNotEmpty()) {
+                            val currentId = player.spuTrack
+                            val checkedIdx = tracks.indexOfFirst { it.id == currentId }
                             val trackNames = tracks.map { it.name }.toTypedArray()
                             val dialog = AlertDialog.Builder(this)
                                 .setTitle("Select Subtitle")
-                                .setItems(trackNames) { _, which -> player.setSpuTrack(tracks[which].id) }
+                                .setSingleChoiceItems(trackNames, checkedIdx) { dlg, which ->
+                                    player.setSpuTrack(tracks[which].id)
+                                    Toast.makeText(this, "Subtitle: ${tracks[which].name}", Toast.LENGTH_SHORT).show()
+                                    dlg.dismiss()
+                                }
                                 .create()
                             dialog.show()
                             applyFlatGlassStyle(dialog)
@@ -674,15 +686,21 @@ class PlayerActivity : AppCompatActivity() {
         tvAudioValue?.text = selectedTrack?.name ?: "Default"
 
         view.findViewById<View>(R.id.rowAudioTrack)?.setOnClickListener {
-            if (currentTracks != null && currentTracks.isNotEmpty()) {
-                val trackNames = currentTracks.map { it.name }.toTypedArray()
-                AlertDialog.Builder(this)
+            val latestTracks = vlcPlayer?.audioTracks ?: currentTracks
+            if (latestTracks != null && latestTracks.isNotEmpty()) {
+                val activeId = vlcPlayer?.audioTrack ?: -1
+                val checkedIdx = latestTracks.indexOfFirst { it.id == activeId }
+                val trackNames = latestTracks.map { it.name }.toTypedArray()
+                val dialog = AlertDialog.Builder(this)
                     .setTitle("Select Audio Track")
-                    .setItems(trackNames) { _, which ->
-                        vlcPlayer?.setAudioTrack(currentTracks[which].id)
-                        tvAudioValue?.text = currentTracks[which].name
+                    .setSingleChoiceItems(trackNames, checkedIdx) { dlg, which ->
+                        vlcPlayer?.setAudioTrack(latestTracks[which].id)
+                        tvAudioValue?.text = latestTracks[which].name
+                        dlg.dismiss()
                     }
-                    .show()
+                    .create()
+                dialog.show()
+                applyFlatGlassStyle(dialog)
             } else {
                 Toast.makeText(this, "No alternate audio tracks", Toast.LENGTH_SHORT).show()
             }
@@ -698,15 +716,21 @@ class PlayerActivity : AppCompatActivity() {
         tvSubValue?.text = selectedSub?.name ?: "Off"
 
         view.findViewById<View>(R.id.rowSubtitles)?.setOnClickListener {
-            if (currentSubs != null && currentSubs.isNotEmpty()) {
-                val names = currentSubs.map { it.name }.toTypedArray()
-                AlertDialog.Builder(this)
+            val latestSubs = vlcPlayer?.spuTracks ?: currentSubs
+            if (latestSubs != null && latestSubs.isNotEmpty()) {
+                val activeId = vlcPlayer?.spuTrack ?: -1
+                val checkedIdx = latestSubs.indexOfFirst { it.id == activeId }
+                val names = latestSubs.map { it.name }.toTypedArray()
+                val dialog = AlertDialog.Builder(this)
                     .setTitle("Select Subtitle")
-                    .setItems(names) { _, which ->
-                        vlcPlayer?.setSpuTrack(currentSubs[which].id)
-                        tvSubValue?.text = currentSubs[which].name
+                    .setSingleChoiceItems(names, checkedIdx) { dlg, which ->
+                        vlcPlayer?.setSpuTrack(latestSubs[which].id)
+                        tvSubValue?.text = latestSubs[which].name
+                        dlg.dismiss()
                     }
-                    .show()
+                    .create()
+                dialog.show()
+                applyFlatGlassStyle(dialog)
             } else {
                 Toast.makeText(this, "No subtitles found", Toast.LENGTH_SHORT).show()
             }

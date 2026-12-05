@@ -3,6 +3,7 @@ package com.Shyam.xplayer.util
 import android.content.Context
 import android.util.Log
 import com.Shyam.xplayer.model.YouTubeAudioQuality
+import com.Shyam.xplayer.model.YouTubeChapter
 import com.Shyam.xplayer.model.YouTubeSubtitle
 import com.Shyam.xplayer.model.YouTubeVideoItem
 import com.Shyam.xplayer.model.YouTubeVideoQuality
@@ -107,12 +108,21 @@ object ExtractionEngine {
         }
     }
 
-    private fun languageDisplayName(code: String): String {
+    private fun languageDisplayNameShort(code: String): String {
         val base = code.substringBefore('-').substringBefore('_')
         val loc = Locale.forLanguageTag(base)
         val name = loc.getDisplayLanguage(Locale.ENGLISH)
         return if (name.isNotBlank() && !name.equals(base, ignoreCase = true)) {
-            "$name (${code})"
+            name.replaceFirstChar { it.uppercase() }
+        } else {
+            code.uppercase()
+        }
+    }
+
+    private fun languageDisplayName(code: String): String {
+        val shortName = languageDisplayNameShort(code)
+        return if (!shortName.equals(code, ignoreCase = true)) {
+            "$shortName ($code)"
         } else {
             code.uppercase()
         }
@@ -249,6 +259,9 @@ object ExtractionEngine {
                 val protocol: String,
                 val hasVideo: Boolean,
                 val hasAudio: Boolean,
+                val languageCode: String,
+                val isOriginal: Boolean,
+                val formatNote: String,
                 val headers: Map<String, String>
             )
 
@@ -272,6 +285,13 @@ object ExtractionEngine {
                     val hasVideo = vcodec.isNotBlank() && vcodec != "none" && height >= 144
                     val hasAudio = (acodec.isNotBlank() && acodec != "none") ||
                         (!hasVideo && (ext == "m4a" || ext == "mp3" || ext == "opus" || ext == "webm" || ext == "aac"))
+                    val rawLang = f.optString("language", "")
+                        .takeIf { it.isNotBlank() && !it.equals("none", true) && !it.equals("und", true) && !it.equals("null", true) }
+                        ?: ""
+                    val langPref = f.optInt("language_preference", Int.MIN_VALUE)
+                    val isOrig = langPref >= 0 ||
+                        formatNote.contains("original", true) ||
+                        formatNote.contains("default", true)
 
                     val hdrs = mutableMapOf<String, String>()
                     f.optJSONObject("http_headers")?.let { hObj ->
@@ -297,14 +317,20 @@ object ExtractionEngine {
                             protocol = protocol,
                             hasVideo = hasVideo,
                             hasAudio = hasAudio,
+                            languageCode = rawLang,
+                            isOriginal = isOrig,
+                            formatNote = formatNote,
                             headers = hdrs
                         )
                     )
                 }
             }
 
-            // Build Audio Qualities
+            // Build Audio Qualities (preserving distinct dubbed audio languages!)
             val audioCandidates = rawFormats.filter { !it.hasVideo && it.hasAudio }
+            val distinctLangCodes = audioCandidates.map { it.languageCode.lowercase() }.filter { it.isNotBlank() }.distinct()
+            val hasMultipleLanguages = distinctLangCodes.size > 1
+
             val audioQualities = audioCandidates.map { af ->
                 val rawAbr = if (af.abr > 0) af.abr.toInt() else if (af.tbr > 0) af.tbr.toInt() else 128
                 val formatName = when {
@@ -328,24 +354,63 @@ object ExtractionEngine {
                         size = (rawAbr.toLong() * 1000L / 8L) * durationSec
                     }
                 }
+                val langFriendly = if (af.languageCode.isNotBlank()) {
+                    val baseName = languageDisplayNameShort(af.languageCode)
+                    if (af.isOriginal && hasMultipleLanguages) "$baseName (Original)" else baseName
+                } else ""
+                val qLabel = if (langFriendly.isNotBlank()) {
+                    "$rawAbr kbps $formatName • $langFriendly"
+                } else {
+                    "$rawAbr kbps $formatName"
+                }
                 YouTubeAudioQuality(
-                    qualityLabel = "$rawAbr kbps $formatName",
+                    qualityLabel = qLabel,
                     bitrateKbps = rawAbr,
                     format = formatName,
                     approximateSizeBytes = size,
                     streamUrl = af.url,
                     formatId = af.formatId,
                     isExactSize = exact,
-                    acodec = af.acodec
+                    acodec = af.acodec,
+                    languageCode = af.languageCode,
+                    languageLabel = langFriendly,
+                    isOriginal = af.isOriginal,
+                    formatNote = af.formatNote
                 )
             }.sortedWith(
-                compareByDescending<YouTubeAudioQuality> { it.isExactSize }
+                compareByDescending<YouTubeAudioQuality> { it.isOriginal }
+                    .thenByDescending { it.isExactSize }
                     .thenByDescending { it.format == "M4A" }
                     .thenByDescending { it.bitrateKbps }
-            ).distinctBy { "${it.bitrateKbps}_${it.format}" }
-                .sortedByDescending { it.bitrateKbps }
+            ).distinctBy { "${it.languageCode.lowercase()}_${it.bitrateKbps}_${it.format}" }
+                .sortedWith(
+                    compareByDescending<YouTubeAudioQuality> { it.isOriginal }
+                        .thenBy { it.languageLabel }
+                        .thenByDescending { it.bitrateKbps }
+                )
 
-            val bestAudioForMerge = audioQualities.firstOrNull { it.format == "M4A" } ?: audioQualities.firstOrNull()
+            // Pick best quality track per dubbed language (preferring M4A for MP4 muxing)
+            val dubbedAudioTracks = audioQualities
+                .filter { it.languageCode.isNotBlank() }
+                .groupBy { it.languageCode.lowercase() }
+                .values
+                .mapNotNull { tracksForLang ->
+                    tracksForLang.maxWithOrNull(
+                        compareBy<YouTubeAudioQuality>(
+                            { it.format == "M4A" },
+                            { it.isExactSize },
+                            { it.bitrateKbps }
+                        )
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<YouTubeAudioQuality> { it.isOriginal }
+                        .thenBy { it.languageLabel }
+                )
+
+            val bestAudioForMerge = audioQualities.firstOrNull { it.isOriginal && it.format == "M4A" }
+                ?: audioQualities.firstOrNull { it.format == "M4A" }
+                ?: audioQualities.firstOrNull()
             val bestAudioSizeBytes = bestAudioForMerge?.approximateSizeBytes ?: 0L
 
             // Build Video Qualities (pick best format per resolution, preferring MP4/H264 & exact sizes)
@@ -451,6 +516,18 @@ object ExtractionEngine {
             }
 
             val extractedSubtitles = parseSubtitlesFromJson(json)
+            val chaptersList = mutableListOf<YouTubeChapter>()
+            json.optJSONArray("chapters")?.let { chArr ->
+                for (i in 0 until chArr.length()) {
+                    val ch = chArr.optJSONObject(i) ?: continue
+                    val chTitle = ch.optString("title", "").trim().ifBlank { "Chapter ${i + 1}" }
+                    val startSec = kotlin.math.round(ch.optDouble("start_time", -1.0)).toLong()
+                    val endSec = kotlin.math.round(ch.optDouble("end_time", -1.0)).toLong()
+                    if (startSec >= 0L && endSec > startSec) {
+                        chaptersList.add(YouTubeChapter(title = chTitle, startSec = startSec, endSec = endSec))
+                    }
+                }
+            }
 
             if (videoQualities.isNotEmpty() || directStream.startsWith("http")) {
                 val resultItem = YouTubeVideoItem(
@@ -463,7 +540,10 @@ object ExtractionEngine {
                     streamUrl = directStream,
                     videoQualities = videoQualities,
                     audioQualities = finalAudioQualities,
+                    dubbedAudioTracks = dubbedAudioTracks,
                     subtitles = extractedSubtitles,
+                    chapters = chaptersList,
+                    hasMultiAudio = dubbedAudioTracks.size > 1,
                     sourceUrl = cleanUrl
                 )
                 extractionCache[cleanUrl] = resultItem
