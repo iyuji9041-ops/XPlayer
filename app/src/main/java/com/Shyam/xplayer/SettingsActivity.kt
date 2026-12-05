@@ -260,7 +260,7 @@ private fun SettingsScreen(
                     ) {
                         SettingsValuePillRow(
                             palette = palette,
-                            iconRes = R.drawable.ic_play_arrow,
+                            iconVector = NovaIcons.PlayArrow,
                             iconTint = palette.accent,
                             title = "Auto-Resume Control",
                             subtitle = resumeOptions[resumeIdx],
