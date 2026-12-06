@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.Shyam.xplayer.ui.ThemeStudioBottomSheet
 import com.Shyam.xplayer.util.AppThemeMode
 import com.Shyam.xplayer.util.NovaIcons
 import com.Shyam.xplayer.util.PlaybackProgressStore
@@ -111,8 +112,6 @@ private fun SettingsScreen(
     val timeoutPills = remember { listOf("3s", "5s", "Always") }
     val tapOptions = remember { listOf("5 seconds", "10 seconds", "15 seconds") }
     val tapPills = remember { listOf("5s", "10s", "15s") }
-    val themeOptions = remember { listOf("Deep AMOLED Dark", "Material Dark", "Light Mode") }
-    val themePills = remember { listOf("AMOLED", "DARK", "LIGHT") }
     val subSizes = remember { listOf("Small (75%)", "Medium (100%)", "Large (135%)", "Extra Large (175%)") }
     val subPills = remember { listOf("75%", "100%", "135%", "175%") }
     val syncOptions = remember {
@@ -127,7 +126,7 @@ private fun SettingsScreen(
     var fastSeek by remember { mutableStateOf(prefs.getBoolean("fast_seek", true)) }
 
     var quickPanel by remember { mutableStateOf(prefs.getBoolean("quick_panel_enabled", true)) }
-    var themeIdx by remember { mutableIntStateOf(prefs.getInt("app_theme_mode", 0).coerceIn(0, themeOptions.lastIndex)) }
+    var showThemeStudio by remember { mutableStateOf(false) }
     var timeoutIdx by remember { mutableIntStateOf(prefs.getInt("ui_timeout_mode", 1).coerceIn(0, timeoutOptions.lastIndex)) }
 
     var subSizeIdx by remember { mutableIntStateOf(prefs.getInt("subtitle_size", 1).coerceIn(0, subSizes.lastIndex)) }
@@ -388,19 +387,9 @@ private fun SettingsScreen(
                             iconVector = NovaIcons.Palette,
                             iconTint = palette.accent,
                             title = "App Theme Mode",
-                            subtitle = themeOptions[themeIdx],
-                            valuePill = themePills[themeIdx],
-                            onClick = {
-                                activeSingleChoice = SingleChoiceDialogSpec(
-                                    title = "App Theme Mode",
-                                    options = themeOptions,
-                                    selectedIndex = themeIdx
-                                ) { which ->
-                                    themeIdx = which
-                                    onThemeChanged(AppThemeMode.fromId(which))
-                                    Toast.makeText(context, "Theme applied: ${themeOptions[which]}", Toast.LENGTH_SHORT).show()
-                                }
-                            }
+                            subtitle = "${palette.mode.label} (12 themes)",
+                            valuePill = palette.mode.shortPill,
+                            onClick = { showThemeStudio = true }
                         )
 
                         SettingsValuePillRow(
@@ -698,6 +687,18 @@ private fun SettingsScreen(
                 item { Spacer(modifier = Modifier.height(16.dp)) }
             }
         }
+    }
+
+    if (showThemeStudio) {
+        ThemeStudioBottomSheet(
+            palette = palette,
+            activeMode = palette.mode,
+            onSelectTheme = { chosen ->
+                onThemeChanged(chosen)
+                Toast.makeText(context, "Theme applied: ${chosen.label}", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showThemeStudio = false }
+        )
     }
 
     // Prototype Single-Choice Pill Picker Dialog

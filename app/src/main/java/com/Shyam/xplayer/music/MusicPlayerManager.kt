@@ -3,7 +3,10 @@ package com.Shyam.xplayer.music
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import com.Shyam.xplayer.audio.AudioPlaybackService
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +34,10 @@ enum class RepeatMode {
 object MusicPlayerManager {
 
     private var mediaPlayer: MediaPlayer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var sleepRunnable: Runnable? = null
+
     var playlist = ArrayList<MusicTrack>()
     var currentIndex = -1
     var isPlaying = false
@@ -41,6 +48,10 @@ object MusicPlayerManager {
     var shuffleEnabled: Boolean = false
         private set
     var repeatMode: RepeatMode = RepeatMode.OFF
+        private set
+    var boostPercent: Int = 100
+        private set
+    var sleepMinutes: Int = 0
         private set
 
     private val _currentTrackFlow = MutableStateFlow<MusicTrack?>(null)
@@ -57,6 +68,15 @@ object MusicPlayerManager {
 
     private val _repeatModeFlow = MutableStateFlow(RepeatMode.OFF)
     val repeatModeFlow: StateFlow<RepeatMode> = _repeatModeFlow.asStateFlow()
+
+    private val _boostPercentFlow = MutableStateFlow(100)
+    val boostPercentFlow: StateFlow<Int> = _boostPercentFlow.asStateFlow()
+
+    private val _sleepMinutesFlow = MutableStateFlow(0)
+    val sleepMinutesFlow: StateFlow<Int> = _sleepMinutesFlow.asStateFlow()
+
+    private val _favoriteIdsFlow = MutableStateFlow<Set<String>>(emptySet())
+    val favoriteIdsFlow: StateFlow<Set<String>> = _favoriteIdsFlow.asStateFlow()
 
     private val _playlistFlow = MutableStateFlow<List<MusicTrack>>(emptyList())
     val playlistFlow: StateFlow<List<MusicTrack>> = _playlistFlow.asStateFlow()
@@ -80,9 +100,19 @@ object MusicPlayerManager {
         val track = getCurrentTrack() ?: return
         val appCtx = context.applicationContext
         try {
+            releaseEnhancer()
             mediaPlayer?.stop()
             mediaPlayer?.release()
             mediaPlayer = null
+
+            val prefs = appCtx.getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+            if (_favoriteIdsFlow.value.isEmpty()) {
+                _favoriteIdsFlow.value = prefs.getStringSet("favorite_music_ids", emptySet())?.toSet() ?: emptySet()
+            }
+            if (boostPercent == 100 && prefs.getBoolean("audio_boost", false)) {
+                boostPercent = 120
+                _boostPercentFlow.value = 120
+            }
 
             mediaPlayer = MediaPlayer().apply {
                 setWakeMode(appCtx, PowerManager.PARTIAL_WAKE_LOCK)
@@ -105,6 +135,7 @@ object MusicPlayerManager {
                 }
                 start()
             }
+            applyBoostToSession(mediaPlayer)
 
             isPlaying = true
             _currentTrackFlow.value = track
@@ -220,6 +251,76 @@ object MusicPlayerManager {
         _repeatModeFlow.value = repeatMode
     }
 
+    fun cycleBoostPercent() {
+        val levels = listOf(100, 120, 150, 200)
+        val nextIdx = (levels.indexOf(boostPercent) + 1) % levels.size
+        boostPercent = levels[nextIdx]
+        _boostPercentFlow.value = boostPercent
+        applyBoostToSession(mediaPlayer)
+    }
+
+    fun cycleSleepTimer(context: Context) {
+        val options = listOf(0, 15, 30, 60)
+        val nextIdx = (options.indexOf(sleepMinutes) + 1) % options.size
+        sleepMinutes = options[nextIdx]
+        _sleepMinutesFlow.value = sleepMinutes
+
+        sleepRunnable?.let { mainHandler.removeCallbacks(it) }
+        sleepRunnable = null
+
+        if (sleepMinutes > 0) {
+            val appCtx = context.applicationContext
+            val task = Runnable {
+                sleepMinutes = 0
+                _sleepMinutesFlow.value = 0
+                if (isPlaying) {
+                    mediaPlayer?.pause()
+                    isPlaying = false
+                    _isPlayingFlow.value = false
+                    onPlaybackStateChanged?.invoke(false)
+                    AudioPlaybackService.notifyStateChanged(appCtx)
+                }
+            }
+            sleepRunnable = task
+            mainHandler.postDelayed(task, sleepMinutes * 60_000L)
+        }
+    }
+
+    fun toggleFavorite(context: Context, trackId: Long) {
+        val key = trackId.toString()
+        val current = _favoriteIdsFlow.value.toMutableSet()
+        if (!current.add(key)) {
+            current.remove(key)
+        }
+        _favoriteIdsFlow.value = current
+        context.applicationContext.getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet("favorite_music_ids", current)
+            .apply()
+    }
+
+    private fun releaseEnhancer() {
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
+    }
+
+    private fun applyBoostToSession(player: MediaPlayer?) {
+        val mp = player ?: return
+        runCatching {
+            if (loudnessEnhancer == null) {
+                loudnessEnhancer = LoudnessEnhancer(mp.audioSessionId)
+            }
+            val gainMb = when {
+                boostPercent <= 100 -> 0
+                boostPercent <= 120 -> 450
+                boostPercent <= 150 -> 900
+                else -> 1450
+            }
+            loudnessEnhancer?.setTargetGain(gainMb)
+            loudnessEnhancer?.enabled = boostPercent > 100
+        }
+    }
+
     fun seekTo(positionMs: Int) {
         runCatching { mediaPlayer?.seekTo(positionMs) }
     }
@@ -233,6 +334,11 @@ object MusicPlayerManager {
     }
 
     fun stop(context: Context? = null) {
+        sleepRunnable?.let { mainHandler.removeCallbacks(it) }
+        sleepRunnable = null
+        sleepMinutes = 0
+        _sleepMinutesFlow.value = 0
+        releaseEnhancer()
         try {
             mediaPlayer?.stop()
             mediaPlayer?.release()

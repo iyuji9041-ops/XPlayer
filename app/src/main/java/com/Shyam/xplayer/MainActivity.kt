@@ -57,6 +57,8 @@ import com.Shyam.xplayer.music.MusicPlayerManager
 import com.Shyam.xplayer.music.MusicTrack
 import com.Shyam.xplayer.ui.FullMusicPlayerSheet
 import com.Shyam.xplayer.ui.MiniMusicPlayerBar
+import com.Shyam.xplayer.ui.ThemeStudioBottomSheet
+import com.Shyam.xplayer.util.AppThemeMode
 import com.Shyam.xplayer.util.DeleteTarget
 import com.Shyam.xplayer.util.MediaDeleteHelper
 import com.Shyam.xplayer.util.NovaIcons
@@ -212,6 +214,11 @@ class MainActivity : ComponentActivity() {
                     },
                     onOpenSettings = {
                         startActivity(Intent(this, SettingsActivity::class.java))
+                    },
+                    onSelectTheme = { chosenMode ->
+                        ThemeManager.setThemeMode(this, chosenMode)
+                        paletteState = ThemeManager.getPaletteForMode(chosenMode)
+                        ThemeManager.applySystemBars(this)
                     },
                     onRefreshTab = { tabIndex ->
                         when (MAIN_DOCK_TABS.getOrNull(tabIndex)?.id) {
@@ -632,6 +639,7 @@ private fun XPlayerMainScreen(
     onPlayMusic: (List<MusicTrack>, Int) -> Unit,
     onOpenDownloader: () -> Unit,
     onOpenSettings: () -> Unit,
+    onSelectTheme: (AppThemeMode) -> Unit,
     onRefreshTab: (Int) -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -640,6 +648,7 @@ private fun XPlayerMainScreen(
 
     var isSearchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var showThemeStudioSheet by remember { mutableStateOf(false) }
 
     val currentTrack by MusicPlayerManager.currentTrackFlow.collectAsState()
     val isMusicPlaying by MusicPlayerManager.isPlayingFlow.collectAsState()
@@ -741,6 +750,17 @@ private fun XPlayerMainScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    HeaderCircleButton(palette = palette, onClick = { showThemeStudioSheet = true }) {
+                        Icon(
+                            imageVector = NovaIcons.Palette,
+                            contentDescription = "Themes",
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
 
                     Spacer(modifier = Modifier.width(6.dp))
@@ -910,6 +930,18 @@ private fun XPlayerMainScreen(
         FullMusicPlayerSheet(
             palette = palette,
             onDismiss = { onShowFullMusicSheet(false) }
+        )
+    }
+
+    if (showThemeStudioSheet) {
+        ThemeStudioBottomSheet(
+            palette = palette,
+            activeMode = palette.mode,
+            onSelectTheme = { chosen ->
+                onSelectTheme(chosen)
+                Toast.makeText(context, "Theme: ${chosen.label}", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showThemeStudioSheet = false }
         )
     }
 

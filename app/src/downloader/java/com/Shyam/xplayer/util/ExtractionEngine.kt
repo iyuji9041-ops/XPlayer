@@ -33,10 +33,32 @@ object ExtractionEngine {
         .followRedirects(true)
         .build()
 
+    @Volatile
+    private var enginesInitialized = false
+
+    @Synchronized
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
-        runCatching { YoutubeDL.getInstance().init(appCtx) }
-        runCatching { FFmpeg.getInstance().init(appCtx) }
+        val ytdlOk = runCatching { YoutubeDL.getInstance().init(appCtx) }
+            .onFailure { Log.e(TAG, "YoutubeDL init failed: ${it.message}", it) }
+            .isSuccess
+        val ffmpegOk = runCatching { FFmpeg.getInstance().init(appCtx) }
+            .onFailure { Log.e(TAG, "FFmpeg init failed: ${it.message}", it) }
+            .isSuccess
+        enginesInitialized = ytdlOk && ffmpegOk
+    }
+
+    fun resolveFfmpegExecutable(context: Context): File? {
+        val appCtx = context.applicationContext
+        ensureInitialized(appCtx)
+        val candidates = listOf(
+            File(appCtx.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
+            File(appCtx.noBackupFilesDir, "youtubedl-android/ffmpeg/usr/bin/ffmpeg"),
+            File(appCtx.noBackupFilesDir, "youtubedl-android/bin/ffmpeg"),
+            File(appCtx.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        )
+        return candidates.firstOrNull { it.exists() && it.length() > 0L && it.canExecute() }
+            ?: candidates.firstOrNull { it.exists() && it.length() > 0L }
     }
 
     fun getInstalledVersion(context: Context): String {

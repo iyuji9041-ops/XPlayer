@@ -9,6 +9,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -41,6 +45,7 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -485,15 +490,14 @@ class MediaDownloadService : Service() {
 
         try {
             ExtractionEngine.ensureInitialized(applicationContext)
+            val ffmpegExec = ExtractionEngine.resolveFfmpegExecutable(applicationContext)
 
             val targetUrl = req.sourceUrl.ifBlank { req.directStreamUrl }
             var downloadedMediaFile: File? = null
             var downloadedSubFile: File? = null
-            val processId = "dl_${System.currentTimeMillis()}"
-            currentProcessId = processId
 
-            try {
-                val request = YoutubeDLRequest(targetUrl).apply {
+            fun createRequest(withThumbnail: Boolean): YoutubeDLRequest {
+                return YoutubeDLRequest(targetUrl).apply {
                     addOption("-o", "${jobDir.absolutePath}/media.%(ext)s")
                     addOption("--no-mtime")
                     addOption("--no-playlist")
@@ -504,6 +508,10 @@ class MediaDownloadService : Service() {
                     addOption("--no-check-certificates")
                     addOption("--geo-bypass")
 
+                    if (ffmpegExec != null) {
+                        addOption("--ffmpeg-location", ffmpegExec.absolutePath)
+                    }
+
                     if (isTrimmed) {
                         addOption("--download-sections", "*${formatHms(req.trimStartSec)}-${formatHms(req.trimEndSec)}")
                         if (req.forceKeyframesAtCuts) {
@@ -511,7 +519,7 @@ class MediaDownloadService : Service() {
                         }
                     }
 
-                    if (req.embedThumbnail) {
+                    if (withThumbnail) {
                         addOption("--embed-thumbnail")
                         addOption("--convert-thumbnails", "jpg")
                         addOption("--embed-metadata")
@@ -564,7 +572,7 @@ class MediaDownloadService : Service() {
                             req.formatId.isNotBlank() && req.hasAudioInVideoFormat ->
                                 "${req.formatId}/best[height<=${req.targetHeight}]/best"
                             req.formatId.isNotBlank() && !req.hasAudioInVideoFormat ->
-                                "${req.formatId}+bestaudio[ext=m4a]/${req.formatId}+bestaudio/bestvideo[height<=${req.targetHeight}]+bestaudio/best[height<=${req.targetHeight}]/best"
+                                "${req.formatId}+bestaudio[ext=m4a]/${req.formatId}+bestaudio/bestvideo[height<=${req.targetHeight}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${req.targetHeight}]+bestaudio/best[height<=${req.targetHeight}]/best"
                             req.targetHeight > 0 ->
                                 "bestvideo[height<=${req.targetHeight}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${req.targetHeight}]+bestaudio/best[height<=${req.targetHeight}]/best"
                             else ->
@@ -584,49 +592,58 @@ class MediaDownloadService : Service() {
                         }
                     }
                 }
+            }
 
-                YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-                    if (!line.isNullOrBlank() && line.contains("ERROR:", ignoreCase = true)) {
-                        lastErrorMsg = line.substringAfter("ERROR:").trim()
-                    }
-                    val pctFloat = if (progress >= 0f) (progress / 100f).coerceIn(0f, 1f) else _uiState.value.progressPercent
-                    val speedPart = if (!line.isNullOrBlank() && line.contains(" at ")) {
-                        " • " + line.substringAfter(" at ").substringBefore("ETA").trim()
-                    } else ""
-                    val etaPart = if (!line.isNullOrBlank() && line.contains("ETA ")) {
-                        " • ETA " + line.substringAfter("ETA ").trim().substringBefore(" ")
-                    } else ""
-                    val statusLine = if (progress >= 0f) {
-                        "${progress.toInt()}%$speedPart$etaPart"
-                    } else {
-                        when {
-                            isTrimmed -> "Trimming & processing with FFmpeg..."
-                            req.selectedAudioTracks.size >= 2 -> "Muxing multiple audio tracks..."
-                            else -> "Processing with FFmpeg..."
+            fun runYtDlpAttempt(withThumbnail: Boolean) {
+                val processId = "dl_${System.currentTimeMillis()}"
+                currentProcessId = processId
+                try {
+                    val request = createRequest(withThumbnail)
+                    YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+                        if (!line.isNullOrBlank() && line.contains("ERROR:", ignoreCase = true)) {
+                            lastErrorMsg = line.substringAfter("ERROR:").trim()
                         }
-                    }
+                        val pctFloat = if (progress >= 0f) (progress / 100f).coerceIn(0f, 1f) else _uiState.value.progressPercent
+                        val speedPart = if (!line.isNullOrBlank() && line.contains(" at ")) {
+                            " • " + line.substringAfter(" at ").substringBefore("ETA").trim()
+                        } else ""
+                        val etaPart = if (!line.isNullOrBlank() && line.contains("ETA ")) {
+                            " • ETA " + line.substringAfter("ETA ").trim().substringBefore(" ")
+                        } else ""
+                        val statusLine = if (progress >= 0f) {
+                            "${progress.toInt()}%$speedPart$etaPart"
+                        } else {
+                            when {
+                                isTrimmed -> "Trimming & processing with FFmpeg..."
+                                req.selectedAudioTracks.size >= 2 -> "Muxing multiple audio tracks..."
+                                else -> "Merging video & audio..."
+                            }
+                        }
 
-                    _uiState.update {
-                        it.copy(
-                            progressPercent = pctFloat,
-                            progressText = statusLine
+                        _uiState.update {
+                            it.copy(
+                                progressPercent = pctFloat,
+                                progressText = statusLine
+                            )
+                        }
+                        postThrottledProgressNotification(
+                            req = req,
+                            percent = (pctFloat * 100f).toInt(),
+                            statusText = statusLine,
+                            indeterminate = progress < 0f
                         )
                     }
-                    postThrottledProgressNotification(
-                        req = req,
-                        percent = (pctFloat * 100f).toInt(),
-                        statusText = statusLine,
-                        indeterminate = progress < 0f
-                    )
+                } catch (ytdlError: Throwable) {
+                    Log.w(TAG, "yt-dlp download note: ${ytdlError.message}")
+                    if (lastErrorMsg.isBlank()) {
+                        lastErrorMsg = ytdlError.message ?: "yt-dlp failed"
+                    }
+                } finally {
+                    currentProcessId = null
                 }
-            } catch (ytdlError: Throwable) {
-                Log.w(TAG, "yt-dlp download note: ${ytdlError.message}")
-                if (lastErrorMsg.isBlank()) {
-                    lastErrorMsg = ytdlError.message ?: "yt-dlp failed"
-                }
-            } finally {
-                currentProcessId = null
             }
+
+            runYtDlpAttempt(withThumbnail = req.embedThumbnail)
 
             if (cancelRequested.get()) {
                 updateHistoryStatus(req.id, "Cancelled", isSuccess = false)
@@ -640,11 +657,54 @@ class MediaDownloadService : Service() {
                 return
             }
 
-            val produced = jobDir.listFiles()?.toList().orEmpty()
-            downloadedMediaFile = produced.firstOrNull { f ->
-                f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("mp4", "mkv", "webm", "m4a", "mp3", "opus")
+            fun resolveJobOutputFiles(): File? {
+                val mediaExts = setOf("mp4", "mkv", "webm", "m4a", "mp3", "opus")
+                val produced = jobDir.listFiles()?.toList().orEmpty()
+                    .filter { it.isFile && it.length() > 0L && it.extension.lowercase() in mediaExts }
+
+                val fragmentRegex = Regex(".*\\.f\\d+.*", RegexOption.IGNORE_CASE)
+                val mergedProper = produced.firstOrNull { !fragmentRegex.matches(it.nameWithoutExtension) }
+                if (mergedProper != null) {
+                    if (req.isAudio) return mergedProper
+                    val trackInfo = inspectMediaTracks(mergedProper)
+                    if (trackInfo.hasAudio || produced.size == 1 && req.hasAudioInVideoFormat) {
+                        return mergedProper
+                    }
+                }
+
+                if (!req.isAudio) {
+                    // Check if yt-dlp left separate video & audio files (e.g., media.f136.mp4 + media.f140.m4a)
+                    val inspected = produced.map { it to inspectMediaTracks(it) }
+                    val videoPart = inspected.firstOrNull { (_, info) -> info.hasVideo && !info.hasAudio }?.first
+                        ?: produced.firstOrNull { it.extension.lowercase() in setOf("mp4", "mkv", "webm") && fragmentRegex.matches(it.nameWithoutExtension) }
+                    val audioParts = inspected.filter { (_, info) -> info.hasAudio && !info.hasVideo }.map { it.first }
+                        .ifEmpty { produced.filter { it.extension.lowercase() in setOf("m4a", "opus", "mp3", "aac") } }
+
+                    if (videoPart != null && audioParts.isNotEmpty()) {
+                        val muxOut = File(jobDir, "media_muxed.mp4")
+                        if (muxTracksWithMediaMuxer(videoPart, audioParts, muxOut) && muxOut.exists() && muxOut.length() > 0L) {
+                            return muxOut
+                        }
+                    }
+
+                    // If single non-fragment file already has audio (e.g., progressive 360p)
+                    return inspected.firstOrNull { (_, info) -> info.hasVideo && info.hasAudio }?.first
+                }
+
+                return mergedProper ?: produced.firstOrNull()
             }
-            downloadedSubFile = produced.firstOrNull { f ->
+
+            downloadedMediaFile = resolveJobOutputFiles()
+
+            // If thumbnail conversion/embedding failed before merging and produced no playable muxed file, retry once without thumbnail embed
+            if (downloadedMediaFile == null && req.embedThumbnail && !cancelRequested.get()) {
+                lastErrorMsg = ""
+                runYtDlpAttempt(withThumbnail = false)
+                downloadedMediaFile = resolveJobOutputFiles()
+            }
+
+            val producedAll = jobDir.listFiles()?.toList().orEmpty()
+            downloadedSubFile = producedAll.firstOrNull { f ->
                 f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("srt", "vtt")
             }
 
@@ -786,6 +846,118 @@ class MediaDownloadService : Service() {
             )
         } finally {
             jobDir.deleteRecursively()
+        }
+    }
+
+    private data class TrackInspection(val hasVideo: Boolean, val hasAudio: Boolean)
+
+    private fun inspectMediaTracks(file: File): TrackInspection {
+        var hasVideo = false
+        var hasAudio = false
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) hasVideo = true
+                if (mime.startsWith("audio/")) hasAudio = true
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Track inspect failed for ${file.name}: ${e.message}")
+        } finally {
+            runCatching { extractor.release() }
+        }
+        return TrackInspection(hasVideo = hasVideo, hasAudio = hasAudio)
+    }
+
+    private fun muxTracksWithMediaMuxer(videoFile: File, audioFiles: List<File>, outputFile: File): Boolean {
+        val muxer = try {
+            MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        } catch (e: Throwable) {
+            Log.w(TAG, "MediaMuxer init failed: ${e.message}")
+            return false
+        }
+
+        val extractors = mutableListOf<Pair<MediaExtractor, Int>>()
+        var started = false
+        return try {
+            val videoExtractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
+            var videoTrackAdded = false
+            for (i in 0 until videoExtractor.trackCount) {
+                val fmt = videoExtractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    videoExtractor.selectTrack(i)
+                    val outTrackIdx = muxer.addTrack(fmt)
+                    extractors.add(videoExtractor to outTrackIdx)
+                    videoTrackAdded = true
+                    break
+                }
+            }
+            if (!videoTrackAdded) {
+                runCatching { videoExtractor.release() }
+                return false
+            }
+
+            var audioTracksAdded = 0
+            for (audioFile in audioFiles) {
+                val audioExtractor = MediaExtractor()
+                try {
+                    audioExtractor.setDataSource(audioFile.absolutePath)
+                    var added = false
+                    for (i in 0 until audioExtractor.trackCount) {
+                        val fmt = audioExtractor.getTrackFormat(i)
+                        val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                        if (mime.startsWith("audio/")) {
+                            audioExtractor.selectTrack(i)
+                            val outTrackIdx = muxer.addTrack(fmt)
+                            extractors.add(audioExtractor to outTrackIdx)
+                            added = true
+                            audioTracksAdded++
+                            break
+                        }
+                    }
+                    if (!added) runCatching { audioExtractor.release() }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Audio extractor failed for ${audioFile.name}: ${e.message}")
+                    runCatching { audioExtractor.release() }
+                }
+            }
+
+            if (audioTracksAdded == 0) {
+                return false
+            }
+
+            muxer.start()
+            started = true
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            for ((extractor, outTrackIdx) in extractors) {
+                while (!cancelRequested.get()) {
+                    val sampleSize = extractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) break
+                    bufferInfo.offset = 0
+                    bufferInfo.size = sampleSize
+                    bufferInfo.presentationTimeUs = extractor.sampleTime
+                    bufferInfo.flags = extractor.sampleFlags
+                    muxer.writeSampleData(outTrackIdx, buffer, bufferInfo)
+                    extractor.advance()
+                }
+            }
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "MediaMuxer merge error: ${e.message}", e)
+            runCatching { outputFile.delete() }
+            false
+        } finally {
+            for ((ext, _) in extractors) {
+                runCatching { ext.release() }
+            }
+            if (started) {
+                runCatching { muxer.stop() }
+            }
+            runCatching { muxer.release() }
         }
     }
 

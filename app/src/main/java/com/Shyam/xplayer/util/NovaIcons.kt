@@ -793,4 +793,201 @@ object NovaIcons {
             close()
         }
     }
+
+    val SkipPrevious: ImageVector by lazy {
+        buildVector("SkipPrevious") {
+            moveTo(6f, 6f)
+            horizontalLineToRelative(2f)
+            verticalLineToRelative(12f)
+            horizontalLineTo(6f)
+            close()
+            moveTo(9.5f, 12f)
+            lineToRelative(8.5f, 6f)
+            verticalLineTo(6f)
+            close()
+        }
+    }
+
+    val SkipNext: ImageVector by lazy {
+        buildVector("SkipNext") {
+            moveTo(6f, 18f)
+            lineToRelative(8.5f, -6f)
+            lineTo(6f, 6f)
+            verticalLineToRelative(12f)
+            close()
+            moveTo(16f, 6f)
+            verticalLineToRelative(12f)
+            horizontalLineToRelative(2f)
+            verticalLineTo(6f)
+            horizontalLineToRelative(-2f)
+            close()
+        }
+    }
+
+    val Shuffle: ImageVector by lazy {
+        buildVector("Shuffle") {
+            moveTo(10.59f, 9.17f)
+            lineTo(5.41f, 4f)
+            lineTo(4f, 5.41f)
+            lineToRelative(5.17f, 5.17f)
+            lineToRelative(1.42f, -1.41f)
+            close()
+            moveTo(14.5f, 4f)
+            lineToRelative(2.04f, 2.04f)
+            lineTo(4f, 18.59f)
+            lineTo(5.41f, 20f)
+            lineTo(17.96f, 7.46f)
+            lineTo(20f, 9.5f)
+            verticalLineTo(4f)
+            horizontalLineToRelative(-5.5f)
+            close()
+            moveTo(14.83f, 13.41f)
+            lineToRelative(-1.41f, 1.41f)
+            lineToRelative(3.13f, 3.13f)
+            lineTo(14.5f, 20f)
+            horizontalLineTo(20f)
+            verticalLineToRelative(-5.5f)
+            lineToRelative(-2.04f, 2.04f)
+            lineToRelative(-3.13f, -3.13f)
+            close()
+        }
+    }
+
+    val Repeat: ImageVector by lazy {
+        buildVector("Repeat") {
+            moveTo(7f, 7f)
+            horizontalLineToRelative(10f)
+            verticalLineToRelative(3f)
+            lineToRelative(4f, -4f)
+            lineToRelative(-4f, -4f)
+            verticalLineToRelative(3f)
+            horizontalLineTo(5f)
+            verticalLineToRelative(6f)
+            horizontalLineToRelative(2f)
+            verticalLineTo(7f)
+            close()
+            moveTo(17f, 17f)
+            horizontalLineTo(7f)
+            verticalLineToRelative(-3f)
+            lineToRelative(-4f, 4f)
+            lineToRelative(4f, 4f)
+            verticalLineToRelative(-3f)
+            horizontalLineToRelative(12f)
+            verticalLineToRelative(-6f)
+            horizontalLineToRelative(-2f)
+            verticalLineToRelative(4f)
+            close()
+        }
+    }
+
+    val RepeatOne: ImageVector by lazy {
+        buildVector("RepeatOne") {
+            moveTo(7f, 7f)
+            horizontalLineToRelative(10f)
+            verticalLineToRelative(3f)
+            lineToRelative(4f, -4f)
+            lineToRelative(-4f, -4f)
+            verticalLineToRelative(3f)
+            horizontalLineTo(5f)
+            verticalLineToRelative(6f)
+            horizontalLineToRelative(2f)
+            verticalLineTo(7f)
+            close()
+            moveTo(17f, 17f)
+            horizontalLineTo(7f)
+            verticalLineToRelative(-3f)
+            lineToRelative(-4f, 4f)
+            lineToRelative(4f, 4f)
+            verticalLineToRelative(-3f)
+            horizontalLineToRelative(12f)
+            verticalLineToRelative(-6f)
+            horizontalLineToRelative(-2f)
+            verticalLineToRelative(4f)
+            close()
+            moveTo(13f, 15f)
+            verticalLineTo(9f)
+            horizontalLineToRelative(-1f)
+            lineToRelative(-2f, 1f)
+            verticalLineToRelative(1f)
+            horizontalLineToRelative(1.5f)
+            verticalLineToRelative(4f)
+            horizontalLineTo(13f)
+            close()
+        }
+    }
+
+    val Favorite: ImageVector by lazy {
+        buildVector("Favorite") {
+            moveTo(12f, 21.35f)
+            lineToRelative(-1.45f, -1.32f)
+            curveTo(5.4f, 15.36f, 2f, 12.28f, 2f, 8.5f)
+            curveTo(2f, 5.42f, 4.42f, 3f, 7.5f, 3f)
+            curveToRelative(1.74f, 0f, 3.41f, 0.81f, 4.5f, 2.09f)
+            curveTo(13.09f, 3.81f, 14.76f, 3f, 16.5f, 3f)
+            curveTo(19.58f, 3f, 22f, 5.42f, 22f, 8.5f)
+            curveToRelative(0f, 3.78f, -3.4f, 6.86f, -8.55f, 11.54f)
+            lineTo(12f, 21.35f)
+            close()
+        }
+    }
+
+    val FavoriteBorder: ImageVector by lazy {
+        buildVector("FavoriteBorder") {
+            moveTo(16.5f, 3f)
+            curveToRelative(-1.74f, 0f, -3.41f, 0.81f, -4.5f, 2.09f)
+            curveTo(10.91f, 3.81f, 9.24f, 3f, 7.5f, 3f)
+            curveTo(4.42f, 3f, 2f, 5.42f, 2f, 8.5f)
+            curveToRelative(0f, 3.78f, 3.4f, 6.86f, 8.55f, 11.54f)
+            lineTo(12f, 21.35f)
+            lineToRelative(1.45f, -1.32f)
+            curveTo(18.6f, 15.36f, 22f, 12.28f, 22f, 8.5f)
+            curveTo(22f, 5.42f, 19.58f, 3f, 16.5f, 3f)
+            close()
+            moveTo(12.1f, 18.55f)
+            lineToRelative(-0.1f, 0.1f)
+            lineToRelative(-0.1f, -0.1f)
+            curveTo(7.14f, 14.24f, 4f, 11.39f, 4f, 8.5f)
+            curveTo(4f, 6.5f, 5.5f, 5f, 7.5f, 5f)
+            curveToRelative(1.54f, 0f, 3.04f, 0.99f, 3.57f, 2.36f)
+            horizontalLineToRelative(1.87f)
+            curveTo(13.46f, 5.99f, 14.96f, 5f, 16.5f, 5f)
+            curveToRelative(2f, 0f, 3.5f, 1.5f, 3.5f, 3.5f)
+            curveToRelative(0f, 2.89f, -3.14f, 5.74f, -7.9f, 10.05f)
+            close()
+        }
+    }
+
+    val QueueMusic: ImageVector by lazy {
+        buildVector("QueueMusic") {
+            moveTo(15f, 6f)
+            horizontalLineTo(3f)
+            verticalLineToRelative(2f)
+            horizontalLineToRelative(12f)
+            verticalLineTo(6f)
+            close()
+            moveTo(15f, 10f)
+            horizontalLineTo(3f)
+            verticalLineToRelative(2f)
+            horizontalLineToRelative(12f)
+            verticalLineToRelative(-2f)
+            close()
+            moveTo(3f, 16f)
+            horizontalLineToRelative(8f)
+            verticalLineToRelative(-2f)
+            horizontalLineTo(3f)
+            verticalLineToRelative(2f)
+            close()
+            moveTo(17f, 6f)
+            verticalLineToRelative(8.18f)
+            curveToRelative(-0.31f, -0.11f, -0.65f, -0.18f, -1f, -0.18f)
+            curveToRelative(-1.66f, 0f, -3f, 1.34f, -3f, 3f)
+            reflectiveCurveToRelative(1.34f, 3f, 3f, 3f)
+            reflectiveCurveToRelative(3f, -1.34f, 3f, -3f)
+            verticalLineTo(8f)
+            horizontalLineToRelative(3f)
+            verticalLineTo(6f)
+            horizontalLineToRelative(-5f)
+            close()
+        }
+    }
 }
