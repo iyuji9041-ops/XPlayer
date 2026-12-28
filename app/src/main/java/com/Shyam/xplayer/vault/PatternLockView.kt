@@ -48,6 +48,12 @@ class PatternLockView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
 
+    private val selectedDotGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#3300E676")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#9900E676")
         style = Paint.Style.STROKE
@@ -101,6 +107,7 @@ class PatternLockView @JvmOverloads constructor(
 
         val activeLinePaint = if (isErrorState) errorLinePaint else linePaint
         activeLinePaint.strokeWidth = 5f * density
+        selectedDotGlowPaint.strokeWidth = 3f * density
 
         if (selectedDots.size > 1) {
             for (i in 0 until selectedDots.size - 1) {
@@ -119,11 +126,7 @@ class PatternLockView @JvmOverloads constructor(
             val isSelected = selectedDots.contains(dot)
             if (isSelected) {
                 canvas.drawCircle(dot.x, dot.y, selectedDotRadius, selectedDotPaint)
-                canvas.drawCircle(dot.x, dot.y, selectedDotRadius * 1.8f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.parseColor("#3300E676")
-                    style = Paint.Style.STROKE
-                    strokeWidth = 3f * density
-                })
+                canvas.drawCircle(dot.x, dot.y, selectedDotRadius * 1.8f, selectedDotGlowPaint)
             } else {
                 canvas.drawCircle(dot.x, dot.y, dotRadius, normalDotPaint)
                 canvas.drawCircle(dot.x, dot.y, dotRadius * 2.2f, normalDotOuterPaint)

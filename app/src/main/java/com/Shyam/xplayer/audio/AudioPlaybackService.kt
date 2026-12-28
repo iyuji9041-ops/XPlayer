@@ -32,6 +32,8 @@ interface ExternalPlaybackController {
     fun isPlaying(): Boolean
     fun getDurationMs(): Long
     fun getPositionMs(): Long
+    fun getPlaybackSpeed(): Float = 1.0f
+    fun setDucking(ducked: Boolean) {}
     fun togglePlayPause()
     fun seekTo(positionMs: Long)
     fun skipBy(deltaMs: Long)
@@ -63,6 +65,14 @@ class AudioPlaybackService : Service() {
         var isVideoAudioMode: Boolean = false
 
         fun startMusicService(context: Context) {
+            // Pause any active background video-audio so both streams never overlap
+            if (isVideoAudioMode) {
+                val prevCtrl = externalController
+                if (prevCtrl?.isPlaying() == true) {
+                    prevCtrl.togglePlayPause()
+                }
+                externalController = null
+            }
             isVideoAudioMode = false
             val intent = Intent(context, AudioPlaybackService::class.java).apply {
                 action = ACTION_START_MUSIC
@@ -71,6 +81,9 @@ class AudioPlaybackService : Service() {
         }
 
         fun startVideoAudioService(context: Context, controller: ExternalPlaybackController) {
+            if (MusicPlayerManager.isPlaying) {
+                MusicPlayerManager.stop(null)
+            }
             externalController = controller
             isVideoAudioMode = true
             val intent = Intent(context, AudioPlaybackService::class.java).apply {
@@ -96,6 +109,7 @@ class AudioPlaybackService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var pausedByTransientFocusLoss = false
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -235,6 +249,7 @@ class AudioPlaybackService : Service() {
     }
 
     private fun handleStop() {
+        pausedByTransientFocusLoss = false
         if (isVideoAudioMode) {
             externalController?.stopBackgroundMode()
             externalController = null
@@ -299,7 +314,7 @@ class AudioPlaybackService : Service() {
         }
 
         val stateCode = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        val speed = if (isVideoAudioMode) 1.0f else MusicPlayerManager.playbackSpeed
+        val speed = if (isVideoAudioMode) (externalController?.getPlaybackSpeed() ?: 1.0f) else MusicPlayerManager.playbackSpeed
 
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
@@ -344,9 +359,9 @@ class AudioPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val prevIntent = servicePendingIntent(ACTION_REWIND_15, 1)
+        val prevIntent = servicePendingIntent(if (isVideoAudioMode) ACTION_REWIND_15 else ACTION_PREV, 1)
         val playPauseIntent = servicePendingIntent(ACTION_PLAY_PAUSE, 2)
-        val nextIntent = servicePendingIntent(ACTION_FORWARD_15, 3)
+        val nextIntent = servicePendingIntent(if (isVideoAudioMode) ACTION_FORWARD_15 else ACTION_NEXT, 3)
         val stopIntent = servicePendingIntent(ACTION_STOP, 4)
 
         val playPauseIcon = if (isPlaying) {
@@ -354,6 +369,10 @@ class AudioPlaybackService : Service() {
         } else {
             android.R.drawable.ic_media_play
         }
+        val prevIcon = if (isVideoAudioMode) android.R.drawable.ic_media_rew else android.R.drawable.ic_media_previous
+        val prevLabel = if (isVideoAudioMode) "-15s" else "Previous"
+        val nextIcon = if (isVideoAudioMode) android.R.drawable.ic_media_ff else android.R.drawable.ic_media_next
+        val nextLabel = if (isVideoAudioMode) "+15s" else "Next"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(if (isVideoAudioMode) R.drawable.ic_earbud else R.drawable.ic_music)
@@ -364,9 +383,9 @@ class AudioPlaybackService : Service() {
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(android.R.drawable.ic_media_rew, "-15s", prevIntent)
+            .addAction(prevIcon, prevLabel, prevIntent)
             .addAction(playPauseIcon, if (isPlaying) "Pause" else "Play", playPauseIntent)
-            .addAction(android.R.drawable.ic_media_ff, "+15s", nextIntent)
+            .addAction(nextIcon, nextLabel, nextIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .setStyle(
                 MediaStyle()
@@ -389,11 +408,29 @@ class AudioPlaybackService : Service() {
     }
 
     private fun requestAudioFocus() {
+        abandonAudioFocus()
         val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
             when (focusChange) {
-                AudioManager.AUDIOFOCUS_LOSS,
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    pausedByTransientFocusLoss = false
                     handlePlayPause(forcePause = true)
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    val wasPlaying = if (isVideoAudioMode) externalController?.isPlaying() == true else MusicPlayerManager.isPlaying
+                    pausedByTransientFocusLoss = wasPlaying
+                    if (wasPlaying) handlePlayPause(forcePause = true)
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    if (isVideoAudioMode) externalController?.setDucking(true)
+                    else MusicPlayerManager.setDucking(true)
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    if (isVideoAudioMode) externalController?.setDucking(false)
+                    else MusicPlayerManager.setDucking(false)
+                    if (pausedByTransientFocusLoss) {
+                        pausedByTransientFocusLoss = false
+                        handlePlayPause(forcePlay = true)
+                    }
                 }
             }
         }
@@ -431,6 +468,8 @@ class AudioPlaybackService : Service() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(noisyReceiver) }
         abandonAudioFocus()
+        externalController = null
+        mediaSession.isActive = false
         mediaSession.release()
         super.onDestroy()
     }

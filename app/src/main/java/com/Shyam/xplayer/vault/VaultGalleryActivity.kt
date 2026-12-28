@@ -1,11 +1,14 @@
 package com.Shyam.xplayer.vault
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Intent
-import android.graphics.Color
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.LayoutInflater
 import android.view.View
@@ -19,15 +22,16 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.Shyam.xplayer.PlayerActivity
 import com.Shyam.xplayer.R
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 data class VaultVideoItem(val file: File, val originalName: String, val sizeBytes: Long)
 
@@ -84,7 +88,25 @@ class VaultGalleryActivity : AppCompatActivity() {
             startActivityForResult(Intent.createChooser(intent, "Select Video to Secure"), REQUEST_PICK_VIDEO)
         }
 
+        cleanupVaultTempFiles()
         loadVaultVideos()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        cleanupVaultTempFiles()
+    }
+
+    override fun onDestroy() {
+        cleanupVaultTempFiles()
+        super.onDestroy()
+    }
+
+    private fun cleanupVaultTempFiles() {
+        runCatching {
+            cacheDir.listFiles { f -> f.isFile && f.name.startsWith("vault_stream_") }
+                ?.forEach { runCatching { it.delete() } }
+        }
     }
 
     private fun loadVaultVideos() {
@@ -93,7 +115,7 @@ class VaultGalleryActivity : AppCompatActivity() {
         val files = dir.listFiles { f -> f.isFile && !f.name.startsWith(".") } ?: emptyArray()
 
         for (f in files) {
-            val decodedName = f.name.replace(".enc", "")
+            val decodedName = f.name.removeSuffix(".enc")
             vaultItems.add(VaultVideoItem(f, decodedName, f.length()))
         }
 
@@ -102,6 +124,7 @@ class VaultGalleryActivity : AppCompatActivity() {
         tvEmpty.visibility = if (vaultItems.isEmpty()) View.VISIBLE else View.GONE
     }
 
+    @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_PICK_VIDEO && resultCode == Activity.RESULT_OK && data?.data != null) {
@@ -111,7 +134,7 @@ class VaultGalleryActivity : AppCompatActivity() {
 
     private fun encryptAndImportVideo(uri: Uri) {
         progressBar.visibility = View.VISIBLE
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             var originalName = "video_${System.currentTimeMillis()}.mp4"
             contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                 val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -120,12 +143,13 @@ class VaultGalleryActivity : AppCompatActivity() {
                 }
             }
 
-            val vaultDir = VaultSecurityManager.getVaultDirectory(this@VaultGalleryActivity)
-            val destEncryptedFile = File(vaultDir, "${originalName}.enc")
+            val destEncryptedFile = VaultSecurityManager.createUniqueVaultFile(this@VaultGalleryActivity, originalName)
 
             try {
-                contentResolver.openInputStream(uri)?.use { inputStream ->
-                    VaultSecurityManager.encryptStreamToFile(inputStream, destEncryptedFile)
+                val inputStream = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Could not open selected video stream")
+                inputStream.use { stream ->
+                    VaultSecurityManager.encryptStreamToFile(stream, destEncryptedFile)
                 }
 
                 withContext(Dispatchers.Main) {
@@ -134,6 +158,7 @@ class VaultGalleryActivity : AppCompatActivity() {
                     loadVaultVideos()
                 }
             } catch (e: Exception) {
+                runCatching { destEncryptedFile.delete() }
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = View.GONE
                     Toast.makeText(this@VaultGalleryActivity, "Failed to encrypt: ${e.message}", Toast.LENGTH_LONG).show()
@@ -144,21 +169,23 @@ class VaultGalleryActivity : AppCompatActivity() {
 
     private fun playVaultVideo(item: VaultVideoItem) {
         progressBar.visibility = View.VISIBLE
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val safeName = VaultSecurityManager.sanitizeVaultFileName(item.originalName)
+            val tempCache = File(cacheDir, "vault_stream_${System.currentTimeMillis()}_$safeName")
             try {
-                val tempCache = File(cacheDir, "vault_stream_${System.currentTimeMillis()}_${item.originalName}")
                 VaultSecurityManager.decryptFile(item.file, tempCache)
-                tempCache.deleteOnExit()
 
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = View.GONE
                     val intent = Intent(this@VaultGalleryActivity, PlayerActivity::class.java).apply {
                         putExtra("video_uri", tempCache.absolutePath)
                         putExtra("video_title", "[Private] ${item.originalName}")
+                        putExtra("is_vault_temp", true)
                     }
                     startActivity(intent)
                 }
             } catch (e: Exception) {
+                runCatching { tempCache.delete() }
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = View.GONE
                     Toast.makeText(this@VaultGalleryActivity, "Decryption error: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -178,17 +205,73 @@ class VaultGalleryActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun videoMimeForName(name: String): String {
+        return when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            else -> "video/mp4"
+        }
+    }
+
     private fun restoreVideo(item: VaultVideoItem) {
         progressBar.visibility = View.VISIBLE
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val safeName = VaultSecurityManager.sanitizeVaultFileName(item.originalName)
+            val tempDecrypted = File(cacheDir, "vault_restore_${System.currentTimeMillis()}_$safeName")
             try {
-                val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-                val targetDir = File(moviesDir, "XPlayer_Restored")
-                if (!targetDir.exists()) targetDir.mkdirs()
+                VaultSecurityManager.decryptFile(item.file, tempDecrypted)
 
-                val restoredFile = File(targetDir, item.originalName)
-                VaultSecurityManager.decryptFile(item.file, restoredFile)
-                item.file.delete()
+                val saved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+                ) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, videoMimeForName(safeName))
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/XPlayer_Restored")
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("Could not create MediaStore entry")
+                    try {
+                        val out = contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Could not open output stream")
+                        out.use { output ->
+                            tempDecrypted.inputStream().use { input -> input.copyTo(output) }
+                        }
+                        values.clear()
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                        true
+                    } catch (e: Throwable) {
+                        runCatching { contentResolver.delete(uri, null, null) }
+                        throw e
+                    }
+                } else {
+                    val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                    val targetDir = File(moviesDir, "XPlayer_Restored")
+                    if (!targetDir.exists()) targetDir.mkdirs()
+
+                    var restoredFile = File(targetDir, safeName)
+                    if (restoredFile.exists()) {
+                        val dot = safeName.lastIndexOf('.')
+                        val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                        val ext = if (dot > 0) safeName.substring(dot) else ""
+                        var idx = 1
+                        while (restoredFile.exists()) {
+                            restoredFile = File(targetDir, "${stem}_$idx$ext")
+                            idx++
+                        }
+                    }
+                    tempDecrypted.copyTo(restoredFile, overwrite = false)
+                    MediaScannerConnection.scanFile(this@VaultGalleryActivity, arrayOf(restoredFile.absolutePath), null, null)
+                    true
+                }
+
+                if (saved) {
+                    item.file.delete()
+                }
 
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = View.GONE
@@ -200,6 +283,8 @@ class VaultGalleryActivity : AppCompatActivity() {
                     progressBar.visibility = View.GONE
                     Toast.makeText(this@VaultGalleryActivity, "Restore failed: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
+            } finally {
+                runCatching { tempDecrypted.delete() }
             }
         }
     }
@@ -241,7 +326,7 @@ class VaultAdapter(
         val item = items[position]
         holder.tvName.text = item.originalName
         val mb = item.sizeBytes / (1024 * 1024f)
-        holder.tvSize.text = String.format("%.2f MB - AES Encrypted", mb)
+        holder.tvSize.text = String.format(Locale.US, "%.2f MB - AES Encrypted", mb)
 
         holder.itemView.setOnClickListener { onPlay(item) }
         holder.btnRestore.setOnClickListener { onRestore(item) }

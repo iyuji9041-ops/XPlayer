@@ -50,13 +50,13 @@ import java.util.Locale
 private fun detectAudioFormatBadge(path: String): String {
     val ext = path.substringAfterLast('.', "").lowercase(Locale.US)
     return when (ext) {
-        "flac" -> "FLAC • 24-BIT"
+        "flac" -> "FLAC • LOSSLESS"
         "wav" -> "WAV • LOSSLESS"
         "alac" -> "ALAC • LOSSLESS"
         "m4a", "aac" -> "M4A • AAC"
-        "opus" -> "OPUS • HI-FI"
+        "opus" -> "OPUS • AUDIO"
         "ogg" -> "OGG • VORBIS"
-        "mp3" -> "MP3 • 320 KBPS"
+        "mp3" -> "MP3 • AUDIO"
         else -> if (ext.isNotBlank()) "${ext.uppercase(Locale.US)} • AUDIO" else "STEREO • AUDIO"
     }
 }
@@ -221,6 +221,7 @@ fun FullMusicPlayerSheet(
     val sleepMinutes by MusicPlayerManager.sleepMinutesFlow.collectAsState()
     val favoriteIds by MusicPlayerManager.favoriteIdsFlow.collectAsState()
     val playlist by MusicPlayerManager.playlistFlow.collectAsState()
+    val currentQueueIndex by MusicPlayerManager.currentIndexFlow.collectAsState()
 
     val track = currentTrack ?: return
     val isFavorite = favoriteIds.contains(track.id.toString())
@@ -232,12 +233,17 @@ fun FullMusicPlayerSheet(
     var isDragging by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
 
-    // Smooth continuous disc rotation synced cleanly with play/pause state
+    // Frame-rate independent vinyl disc rotation (~21 deg/sec on both 60Hz and 120Hz displays)
     var discAngle by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(isPlaying) {
+        var lastFrameNs = 0L
         while (isPlaying) {
-            withFrameNanos {
-                discAngle = (discAngle + 0.35f) % 360f
+            withFrameNanos { frameNs ->
+                if (lastFrameNs != 0L) {
+                    val deltaSec = ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                    discAngle = (discAngle + deltaSec * 21f) % 360f
+                }
+                lastFrameNs = frameNs
             }
         }
     }
@@ -323,8 +329,8 @@ fun FullMusicPlayerSheet(
                         .heightIn(min = 240.dp, max = 420.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(playlist) { index, item ->
-                        val active = item.id == track.id && index == MusicPlayerManager.currentIndex
+                    itemsIndexed(playlist, key = { idx, item -> "${idx}_${item.id}" }) { index, item ->
+                        val active = item.id == track.id && index == currentQueueIndex
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = if (active) palette.activePill else palette.pillSurface,

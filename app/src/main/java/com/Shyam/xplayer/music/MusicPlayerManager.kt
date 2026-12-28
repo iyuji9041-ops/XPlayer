@@ -81,8 +81,22 @@ object MusicPlayerManager {
     private val _playlistFlow = MutableStateFlow<List<MusicTrack>>(emptyList())
     val playlistFlow: StateFlow<List<MusicTrack>> = _playlistFlow.asStateFlow()
 
+    private val _currentIndexFlow = MutableStateFlow(-1)
+    val currentIndexFlow: StateFlow<Int> = _currentIndexFlow.asStateFlow()
+
+    @Volatile
+    private var playGeneration: Long = 0L
+
+    @Volatile
+    private var isPrepared: Boolean = false
+
     var onTrackChanged: ((MusicTrack?) -> Unit)? = null
     var onPlaybackStateChanged: ((Boolean) -> Unit)? = null
+
+    fun setDucking(ducked: Boolean) {
+        val vol = if (ducked) 0.25f else 1.0f
+        runCatching { mediaPlayer?.setVolume(vol, vol) }
+    }
 
     fun getCurrentTrack(): MusicTrack? {
         return if (currentIndex in playlist.indices) playlist[currentIndex] else null
@@ -93,16 +107,23 @@ object MusicPlayerManager {
         playlist.addAll(tracks)
         _playlistFlow.value = playlist.toList()
         currentIndex = index.coerceIn(0, (playlist.size - 1).coerceAtLeast(0))
+        _currentIndexFlow.value = currentIndex
         playCurrent(context)
     }
 
     private fun playCurrent(context: Context) {
         val track = getCurrentTrack() ?: return
         val appCtx = context.applicationContext
+        val generation = ++playGeneration
+        isPrepared = false
+
+        var newPlayer: MediaPlayer? = null
         try {
             releaseEnhancer()
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
+            runCatching {
+                mediaPlayer?.stop()
+                mediaPlayer?.release()
+            }
             mediaPlayer = null
 
             val prefs = appCtx.getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
@@ -114,7 +135,11 @@ object MusicPlayerManager {
                 _boostPercentFlow.value = 120
             }
 
-            mediaPlayer = MediaPlayer().apply {
+            _currentIndexFlow.value = currentIndex
+            _currentTrackFlow.value = track
+            onTrackChanged?.invoke(track)
+
+            newPlayer = MediaPlayer().apply {
                 setWakeMode(appCtx, PowerManager.PARTIAL_WAKE_LOCK)
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -127,42 +152,63 @@ object MusicPlayerManager {
                 } else {
                     setDataSource(appCtx, track.uri)
                 }
-                prepare()
-                if (playbackSpeed != 1.0f) {
-                    runCatching {
-                        playbackParams = playbackParams.setSpeed(playbackSpeed)
+                setOnPreparedListener { mp ->
+                    if (generation != playGeneration) {
+                        runCatching { mp.release() }
+                        return@setOnPreparedListener
                     }
+                    isPrepared = true
+                    if (playbackSpeed != 1.0f) {
+                        runCatching {
+                            mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
+                        }
+                    }
+                    runCatching { mp.start() }
+                    applyBoostToSession(mp)
+                    isPlaying = true
+                    _isPlayingFlow.value = true
+                    onPlaybackStateChanged?.invoke(true)
+                    AudioPlaybackService.startMusicService(appCtx)
                 }
-                start()
-            }
-            applyBoostToSession(mediaPlayer)
-
-            isPlaying = true
-            _currentTrackFlow.value = track
-            _isPlayingFlow.value = true
-            onTrackChanged?.invoke(track)
-            onPlaybackStateChanged?.invoke(true)
-
-            AudioPlaybackService.startMusicService(appCtx)
-
-            mediaPlayer?.setOnCompletionListener {
-                when (repeatMode) {
-                    RepeatMode.ONE -> playCurrent(appCtx)
-                    RepeatMode.ALL -> playNext(appCtx)
-                    RepeatMode.OFF -> {
-                        if (shuffleEnabled || currentIndex < playlist.size - 1) {
-                            playNext(appCtx)
-                        } else {
-                            isPlaying = false
-                            _isPlayingFlow.value = false
-                            onPlaybackStateChanged?.invoke(false)
-                            AudioPlaybackService.notifyStateChanged(appCtx)
+                setOnErrorListener { mp, _, _ ->
+                    if (generation == playGeneration) {
+                        isPrepared = false
+                        releaseEnhancer()
+                        runCatching { mp.release() }
+                        if (mediaPlayer === mp) mediaPlayer = null
+                        isPlaying = false
+                        _isPlayingFlow.value = false
+                        onPlaybackStateChanged?.invoke(false)
+                        AudioPlaybackService.notifyStateChanged(appCtx)
+                    }
+                    true
+                }
+                setOnCompletionListener {
+                    if (generation != playGeneration || !isPrepared) return@setOnCompletionListener
+                    when (repeatMode) {
+                        RepeatMode.ONE -> playCurrent(appCtx)
+                        RepeatMode.ALL -> playNext(appCtx)
+                        RepeatMode.OFF -> {
+                            if (shuffleEnabled || currentIndex < playlist.size - 1) {
+                                playNext(appCtx)
+                            } else {
+                                isPlaying = false
+                                _isPlayingFlow.value = false
+                                onPlaybackStateChanged?.invoke(false)
+                                AudioPlaybackService.notifyStateChanged(appCtx)
+                            }
                         }
                     }
                 }
+                prepareAsync()
             }
+            mediaPlayer = newPlayer
         } catch (e: Exception) {
             e.printStackTrace()
+            releaseEnhancer()
+            runCatching { newPlayer?.release() }
+            mediaPlayer = null
+            isPrepared = false
             isPlaying = false
             _isPlayingFlow.value = false
             onPlaybackStateChanged?.invoke(false)
@@ -171,23 +217,22 @@ object MusicPlayerManager {
 
     fun togglePlayPause(context: Context) {
         val appCtx = context.applicationContext
-        mediaPlayer?.let { player ->
-            if (player.isPlaying) {
-                player.pause()
+        val player = mediaPlayer
+        if (player != null && isPrepared) {
+            if (runCatching { player.isPlaying }.getOrDefault(false)) {
+                runCatching { player.pause() }
                 isPlaying = false
                 _isPlayingFlow.value = false
                 onPlaybackStateChanged?.invoke(false)
             } else {
-                player.start()
+                runCatching { player.start() }
                 isPlaying = true
                 _isPlayingFlow.value = true
                 onPlaybackStateChanged?.invoke(true)
             }
             AudioPlaybackService.notifyStateChanged(appCtx)
-        } ?: run {
-            if (currentIndex in playlist.indices) {
-                playCurrent(appCtx)
-            }
+        } else if (currentIndex in playlist.indices) {
+            playCurrent(appCtx)
         }
     }
 
@@ -334,6 +379,8 @@ object MusicPlayerManager {
     }
 
     fun stop(context: Context? = null) {
+        playGeneration++
+        isPrepared = false
         sleepRunnable?.let { mainHandler.removeCallbacks(it) }
         sleepRunnable = null
         sleepMinutes = 0
@@ -348,6 +395,7 @@ object MusicPlayerManager {
         isPlaying = false
         _isPlayingFlow.value = false
         _currentTrackFlow.value = null
+        _currentIndexFlow.value = -1
         onPlaybackStateChanged?.invoke(false)
         onTrackChanged?.invoke(null)
         context?.let { AudioPlaybackService.stopService(it.applicationContext) }

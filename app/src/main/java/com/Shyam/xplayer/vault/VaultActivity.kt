@@ -135,11 +135,22 @@ class VaultActivity : AppCompatActivity() {
             }
         } else {
             updateDots()
+            val lockoutSec = VaultSecurityManager.getLockoutRemainingSeconds(this)
+            if (lockoutSec > 0L) {
+                Toast.makeText(this, "Too many wrong attempts. Wait ${lockoutSec}s.", Toast.LENGTH_SHORT).show()
+                return
+            }
             if (VaultSecurityManager.verifyMasterPasscode(this, pin)) {
                 startActivity(Intent(this, VaultGalleryActivity::class.java))
                 finish()
             } else {
-                Toast.makeText(this, "Incorrect PIN. Try again.", Toast.LENGTH_SHORT).show()
+                val remAfter = VaultSecurityManager.getLockoutRemainingSeconds(this)
+                val msg = if (remAfter > 0L) {
+                    "Too many wrong attempts. Locked for ${remAfter}s."
+                } else {
+                    "Incorrect PIN. Try again."
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -163,17 +174,22 @@ class VaultActivity : AppCompatActivity() {
         layout.addView(etQuestion)
         layout.addView(etAnswer)
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Set Recovery Question")
             .setMessage("Used to reset your PIN if forgotten.")
             .setView(layout)
             .setCancelable(false)
-            .setPositiveButton("Finish Setup") { _, _ ->
+            .setPositiveButton("Finish Setup", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val q = etQuestion.text.toString().trim()
                 val a = etAnswer.text.toString().trim()
                 if (q.isNotEmpty() && a.isNotEmpty()) {
                     VaultSecurityManager.setMasterPasscode(this, pin, VaultSecurityManager.LockType.PIN)
                     VaultSecurityManager.setSecurityQuestion(this, q, a)
+                    dialog.dismiss()
                     Toast.makeText(this, "Vault successfully protected!", Toast.LENGTH_SHORT).show()
                     startActivity(Intent(this, VaultGalleryActivity::class.java))
                     finish()
@@ -181,7 +197,8 @@ class VaultActivity : AppCompatActivity() {
                     Toast.makeText(this, "Question and Answer cannot be empty.", Toast.LENGTH_SHORT).show()
                 }
             }
-            .show()
+        }
+        dialog.show()
     }
 
     private fun showForgotPinDialog() {

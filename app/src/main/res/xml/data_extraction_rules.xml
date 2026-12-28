@@ -4,16 +4,12 @@
    for details.
 -->
 <data-extraction-rules>
-  <cloud-backup>
-    <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
-  </cloud-backup>
-  <!--
+    <cloud-backup>
+        <exclude domain="sharedpref" path="XPlayerVaultPrefs.xml" />
+        <exclude domain="file" path=".xplayer_vault" />
+    </cloud-backup>
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="XPlayerVaultPrefs.xml" />
+        <exclude domain="file" path=".xplayer_vault" />
     </device-transfer>
-    -->
 </data-extraction-rules>

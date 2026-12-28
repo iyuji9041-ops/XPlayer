@@ -19,25 +19,42 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 object ExtractionEngine {
 
     private const val TAG = "ExtractionEngine"
     private const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val CACHE_TTL_MS = 25L * 60L * 1000L // 25 min before signed stream URLs go stale
+    private const val MAX_CACHE_ENTRIES = 30
+    private const val MAX_HEAD_PROBES = 4
 
-    private val extractionCache = ConcurrentHashMap<String, YouTubeVideoItem>()
+    private data class CacheEntry(val item: YouTubeVideoItem, val cachedAtMs: Long)
+
+    private val extractionCache = ConcurrentHashMap<String, CacheEntry>()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
+
+    private val headClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val urlRegex = Regex("""https?://[^\s"'<>`]+""", RegexOption.IGNORE_CASE)
 
     @Volatile
     private var enginesInitialized = false
 
     @Synchronized
     fun ensureInitialized(context: Context) {
+        if (enginesInitialized) return
         val appCtx = context.applicationContext
         val ytdlOk = runCatching { YoutubeDL.getInstance().init(appCtx) }
             .onFailure { Log.e(TAG, "YoutubeDL init failed: ${it.message}", it) }
@@ -46,6 +63,39 @@ object ExtractionEngine {
             .onFailure { Log.e(TAG, "FFmpeg init failed: ${it.message}", it) }
             .isSuccess
         enginesInitialized = ytdlOk && ffmpegOk
+    }
+
+    fun clearCache() {
+        extractionCache.clear()
+    }
+
+    private fun getValidCached(key: String): YouTubeVideoItem? {
+        val entry = extractionCache[key] ?: return null
+        return if (System.currentTimeMillis() - entry.cachedAtMs <= CACHE_TTL_MS) {
+            entry.item
+        } else {
+            extractionCache.remove(key)
+            null
+        }
+    }
+
+    private fun putCached(cleanUrl: String, rawUrl: String, item: YouTubeVideoItem) {
+        val now = System.currentTimeMillis()
+        if (extractionCache.size >= MAX_CACHE_ENTRIES) {
+            extractionCache.entries.removeIf { now - it.value.cachedAtMs > CACHE_TTL_MS }
+            if (extractionCache.size >= MAX_CACHE_ENTRIES) {
+                val oldestKey = extractionCache.entries.minByOrNull { it.value.cachedAtMs }?.key
+                if (oldestKey != null) extractionCache.remove(oldestKey)
+            }
+        }
+        val entry = CacheEntry(item, now)
+        extractionCache[cleanUrl] = entry
+        extractionCache[rawUrl] = entry
+    }
+
+    fun isPinterestUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return lower.contains("pinterest.") || lower.contains("pin.it/") || lower.contains("pinimg.com/")
     }
 
     fun resolveFfmpegExecutable(context: Context): File? {
@@ -70,32 +120,37 @@ object ExtractionEngine {
 
     fun getCached(url: String): YouTubeVideoItem? {
         val clean = sanitizeUrl(url)
-        return extractionCache[clean] ?: extractionCache[url]
+        return getValidCached(clean) ?: getValidCached(url)
     }
 
     fun sanitizeUrl(input: String): String {
         val s = input.trim().trim('\'', '"', '<', '>', '`', ' ', '\t', '\n')
 
-        if (s.contains("http://") || s.contains("https://")) {
-            val url = if (s.startsWith("http")) s else "https://" + s.substringAfter("://")
-            if (url.contains("youtu.be/")) {
-                val id = url.substringAfter("youtu.be/").substringBefore("?").substringBefore("&").substringBefore("/")
-                return "https://www.youtube.com/watch?v=$id"
+        val matchedUrl = urlRegex.find(s)?.value
+            ?.trimEnd('.', ',', ';', ')', ']', '!', '?')
+        if (!matchedUrl.isNullOrBlank()) {
+            if (matchedUrl.contains("youtu.be/", ignoreCase = true)) {
+                val id = matchedUrl.substringAfter("youtu.be/").substringBefore("?").substringBefore("&").substringBefore("/")
+                if (id.isNotBlank()) return "https://www.youtube.com/watch?v=$id"
             }
-            if (url.contains("youtube.com/shorts/")) {
-                val id = url.substringAfter("youtube.com/shorts/").substringBefore("?").substringBefore("&").substringBefore("/")
-                return "https://www.youtube.com/watch?v=$id"
+            if (matchedUrl.contains("youtube.com/shorts/", ignoreCase = true)) {
+                val id = matchedUrl.substringAfter("youtube.com/shorts/").substringBefore("?").substringBefore("&").substringBefore("/")
+                if (id.isNotBlank()) return "https://www.youtube.com/watch?v=$id"
             }
-            return url
+            return matchedUrl
         }
 
-        if (s.contains("youtu.be/")) {
-            val id = s.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
-            return "https://www.youtube.com/watch?v=$id"
+        if (s.contains("youtu.be/", ignoreCase = true)) {
+            val id = s.substringAfter("youtu.be/").substringBefore("?").substringBefore("&").substringBefore("/")
+            if (id.isNotBlank()) return "https://www.youtube.com/watch?v=$id"
         }
-        if (s.contains("shorts/")) {
-            val id = s.substringAfter("shorts/").substringBefore("?").substringBefore("&")
-            return "https://www.youtube.com/watch?v=$id"
+        if (s.contains("shorts/", ignoreCase = true)) {
+            val id = s.substringAfter("shorts/").substringBefore("?").substringBefore("&").substringBefore("/")
+            if (id.isNotBlank()) return "https://www.youtube.com/watch?v=$id"
+        }
+        if (s.contains("pin.it/", ignoreCase = true)) {
+            val code = s.substringAfter("pin.it/").substringBefore(" ").substringBefore("?").substringBefore("/")
+            if (code.isNotBlank()) return "https://pin.it/$code"
         }
 
         val idCandidate = s.substringBefore("?").substringBefore("&").trim('-', '_', '\'')
@@ -103,11 +158,29 @@ object ExtractionEngine {
             return "https://www.youtube.com/watch?v=$idCandidate"
         }
 
-        if (s.startsWith("www.") || s.contains(".com") || s.contains(".org") || s.contains(".net")) {
+        if (!s.contains(" ") && (s.startsWith("www.", true) || s.contains(".com", true) ||
+                s.contains(".org", true) || s.contains(".net", true) || s.contains("pinterest.", true))
+        ) {
             return "https://$s"
         }
 
         return s
+    }
+
+    private fun resolveRedirectUrl(url: String): String {
+        if (!url.startsWith("http", ignoreCase = true)) return url
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", USER_AGENT)
+                .build()
+            headClient.newCall(req).execute().use { resp ->
+                resp.request.url.toString().ifBlank { url }
+            }
+        } catch (_: Throwable) {
+            url
+        }
     }
 
     suspend fun extract(context: Context, rawUrl: String): YouTubeVideoItem = extractMediaInfo(context, rawUrl)
@@ -120,7 +193,7 @@ object ExtractionEngine {
                 .head()
                 .header("User-Agent", headers["User-Agent"] ?: USER_AGENT)
             headers["Referer"]?.let { builder.header("Referer", it) }
-            httpClient.newCall(builder.build()).execute().use { resp ->
+            headClient.newCall(builder.build()).execute().use { resp ->
                 if (resp.isSuccessful) {
                     resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
                 } else 0L
@@ -213,9 +286,11 @@ object ExtractionEngine {
             addOption("--no-playlist")
             addOption("--socket-timeout", "20")
             addOption("--user-agent", USER_AGENT)
-            addOption("--no-check-certificates")
             addOption("--no-warnings")
             addOption("--geo-bypass")
+            if (isPinterestUrl(cleanUrl)) {
+                addOption("--referer", "https://www.pinterest.com/")
+            }
             if (!extraExtractorArgs.isNullOrBlank()) {
                 addOption("--extractor-args", extraExtractorArgs)
             }
@@ -227,14 +302,27 @@ object ExtractionEngine {
     }
 
     suspend fun extractMediaInfo(context: Context, rawUrl: String): YouTubeVideoItem = withContext(Dispatchers.IO) {
-        val cleanUrl = sanitizeUrl(rawUrl)
-        val cached = extractionCache[cleanUrl] ?: extractionCache[rawUrl]
-        if (cached != null) return@withContext cached
+        val sanitized = sanitizeUrl(rawUrl)
+        val isPinterestInput = isPinterestUrl(sanitized)
+        val cachedInitial = getValidCached(sanitized) ?: getValidCached(rawUrl)
+        if (cachedInitial != null) return@withContext cachedInitial
+
+        // Resolve pin.it short links to canonical pinterest.com/pin/<id>/ URL for reliable extraction
+        val cleanUrl = if (sanitized.contains("pin.it/", ignoreCase = true)) {
+            resolveRedirectUrl(sanitized)
+        } else {
+            sanitized
+        }
+        val cachedResolved = getValidCached(cleanUrl)
+        if (cachedResolved != null) return@withContext cachedResolved
 
         val ytId = when {
-            cleanUrl.contains("v=") -> cleanUrl.substringAfter("v=").substringBefore("&")
-            cleanUrl.contains("youtu.be/") -> cleanUrl.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
-            cleanUrl.contains("shorts/") -> cleanUrl.substringAfter("shorts/").substringBefore("?").substringBefore("&")
+            cleanUrl.contains("v=") && cleanUrl.contains("youtube", ignoreCase = true) ->
+                cleanUrl.substringAfter("v=").substringBefore("&")
+            cleanUrl.contains("youtu.be/", ignoreCase = true) ->
+                cleanUrl.substringAfter("youtu.be/").substringBefore("?").substringBefore("&").substringBefore("/")
+            cleanUrl.contains("shorts/", ignoreCase = true) ->
+                cleanUrl.substringAfter("shorts/").substringBefore("?").substringBefore("&").substringBefore("/")
             else -> null
         }
         val defaultThumbnail = if (ytId != null) "https://img.youtube.com/vi/$ytId/hqdefault.jpg" else ""
@@ -304,9 +392,10 @@ object ExtractionEngine {
                     val acodec = f.optString("acodec", "none")
                     val height = f.optInt("height", 0)
                     val protocol = f.optString("protocol", "")
-                    val hasVideo = vcodec.isNotBlank() && vcodec != "none" && height >= 144
+                    val isKnownVideoCodec = vcodec.isNotBlank() && vcodec != "none"
+                    val hasVideo = isKnownVideoCodec && (height >= 144 || (height == 0 && (acodec.isBlank() || acodec == "none")))
                     val hasAudio = (acodec.isNotBlank() && acodec != "none") ||
-                        (!hasVideo && (ext == "m4a" || ext == "mp3" || ext == "opus" || ext == "webm" || ext == "aac"))
+                        (!isKnownVideoCodec && (ext == "m4a" || ext == "mp3" || ext == "opus" || ext == "aac"))
                     val rawLang = f.optString("language", "")
                         .takeIf { it.isNotBlank() && !it.equals("none", true) && !it.equals("und", true) && !it.equals("null", true) }
                         ?: ""
@@ -348,6 +437,8 @@ object ExtractionEngine {
                 }
             }
 
+            val headProbesUsed = AtomicInteger(0)
+
             // Build Audio Qualities (preserving distinct dubbed audio languages!)
             val audioCandidates = rawFormats.filter { !it.hasVideo && it.hasAudio }
             val distinctLangCodes = audioCandidates.map { it.languageCode.lowercase() }.filter { it.isNotBlank() }.distinct()
@@ -368,7 +459,9 @@ object ExtractionEngine {
                 } else if (af.fileSizeApprox > 0L) {
                     size = af.fileSizeApprox
                 } else {
-                    val headLen = fetchContentLength(af.url, af.headers)
+                    val headLen = if (headProbesUsed.incrementAndGet() <= MAX_HEAD_PROBES) {
+                        fetchContentLength(af.url, af.headers)
+                    } else 0L
                     if (headLen > 0L) {
                         size = headLen
                         exact = true
@@ -459,7 +552,9 @@ object ExtractionEngine {
                     } else if (best.fileSizeApprox > 0L) {
                         videoOnlyOrCombinedSize = best.fileSizeApprox
                     } else {
-                        val headLen = fetchContentLength(best.url, best.headers)
+                        val headLen = if (headProbesUsed.incrementAndGet() <= MAX_HEAD_PROBES) {
+                            fetchContentLength(best.url, best.headers)
+                        } else 0L
                         if (headLen > 0L) {
                             videoOnlyOrCombinedSize = headLen
                             exact = true
@@ -486,16 +581,17 @@ object ExtractionEngine {
                         videoOnlyOrCombinedSize
                     }
 
-                    val tierTag = when {
-                        height >= 2160 -> "4K UHD"
-                        height >= 1440 -> "2K QHD"
-                        height >= 1080 -> "Full HD"
-                        height >= 720 -> "HD"
-                        else -> "SD"
+                    val qualityText = when {
+                        height >= 2160 -> "${height}p 4K UHD"
+                        height >= 1440 -> "${height}p 2K QHD"
+                        height >= 1080 -> "${height}p Full HD"
+                        height >= 720 -> "${height}p HD"
+                        height > 0 -> "${height}p SD"
+                        else -> "Original Quality"
                     }
                     val containerTag = if (best.hasAudio) best.ext.uppercase() else "MP4"
                     YouTubeVideoQuality(
-                        qualityLabel = "${height}p $tierTag",
+                        qualityLabel = qualityText,
                         height = height,
                         format = containerTag,
                         approximateSizeBytes = totalSize,
@@ -551,7 +647,7 @@ object ExtractionEngine {
                 }
             }
 
-            if (videoQualities.isNotEmpty() || directStream.startsWith("http")) {
+            if (videoQualities.isNotEmpty() || (!isPinterestInput && directStream.startsWith("http"))) {
                 val resultItem = YouTubeVideoItem(
                     id = "ytdlp_${System.currentTimeMillis()}",
                     title = title,
@@ -568,8 +664,8 @@ object ExtractionEngine {
                     hasMultiAudio = dubbedAudioTracks.size > 1,
                     sourceUrl = cleanUrl
                 )
-                extractionCache[cleanUrl] = resultItem
-                extractionCache[rawUrl] = resultItem
+                putCached(cleanUrl, rawUrl, resultItem)
+                putCached(sanitized, rawUrl, resultItem)
                 return@withContext resultItem
             }
         } catch (e: Throwable) {
@@ -577,7 +673,19 @@ object ExtractionEngine {
             lastException = e
         }
 
-        // 2. Direct media URL fallback (.mp4, .m3u8, .webm, .mp3, .m4a)
+        // 2. Dedicated Pinterest fallback extractor (handles pin.it, pinterest.*, v1.pinimg.com MP4 & HLS)
+        if (isPinterestInput || isPinterestUrl(cleanUrl)) {
+            val pinterestItem = runCatching { extractPinterestFallback(cleanUrl) }
+                .onFailure { Log.w(TAG, "Pinterest fallback error: ${it.message}", it) }
+                .getOrNull()
+            if (pinterestItem != null) {
+                putCached(cleanUrl, rawUrl, pinterestItem)
+                putCached(sanitized, rawUrl, pinterestItem)
+                return@withContext pinterestItem
+            }
+        }
+
+        // 3. Direct media URL fallback (.mp4, .m3u8, .webm, .mp3, .m4a)
         val isDirectFile = cleanUrl.endsWith(".mp4", true) || cleanUrl.endsWith(".m3u8", true) ||
             cleanUrl.endsWith(".webm", true) || cleanUrl.endsWith(".mp3", true) ||
             cleanUrl.endsWith(".m4a", true) || cleanUrl.contains(".mp4?") ||
@@ -599,7 +707,7 @@ object ExtractionEngine {
                     YouTubeVideoQuality(
                         qualityLabel = "Original Direct Stream",
                         height = 720,
-                        format = "MP4",
+                        format = if (cleanUrl.contains(".m3u8", true)) "HLS" else "MP4",
                         approximateSizeBytes = exactBytes,
                         streamUrl = cleanUrl,
                         hasAudio = true,
@@ -619,14 +727,160 @@ object ExtractionEngine {
                 subtitles = emptyList(),
                 sourceUrl = cleanUrl
             )
-            extractionCache[cleanUrl] = fallbackItem
-            extractionCache[rawUrl] = fallbackItem
+            putCached(cleanUrl, rawUrl, fallbackItem)
+            putCached(sanitized, rawUrl, fallbackItem)
             return@withContext fallbackItem
         }
 
         val errMsg = lastException?.localizedMessage ?: lastException?.message
-            ?: "Could not extract stream. Please check link or tap OTA Update."
+            ?: if (isPinterestInput || isPinterestUrl(cleanUrl)) {
+                "Could not find a downloadable video in this Pinterest pin. Make sure it's a public video pin."
+            } else {
+                "Could not extract stream. Please check link or tap OTA Update."
+            }
         throw IllegalStateException(errMsg)
+    }
+
+    /**
+     * Parses public Pinterest pin HTML/JSON to locate MP4 or HLS video streams
+     * when yt-dlp fails (e.g. mobile share links or updated Pinterest markup).
+     */
+    private fun extractPinterestFallback(pinUrl: String): YouTubeVideoItem? {
+        val targetUrl = if (pinUrl.contains("pin.it/", ignoreCase = true)) resolveRedirectUrl(pinUrl) else pinUrl
+        val req = Request.Builder()
+            .url(targetUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Referer", "https://www.pinterest.com/")
+            .build()
+
+        val html = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            resp.body?.string() ?: return null
+        }
+
+        val unescaped = html
+            .replace("\\u002F", "/")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+
+        val mp4Regex = Regex("""https://v\d*\.pinimg\.com/videos/[^\s"'<>\\]+\.mp4(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+        val m3u8Regex = Regex("""https://v\d*\.pinimg\.com/videos/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+
+        val mp4Urls = mp4Regex.findAll(unescaped).map { it.value }.distinct().toList()
+        val m3u8Urls = m3u8Regex.findAll(unescaped).map { it.value }.distinct().toList()
+
+        if (mp4Urls.isEmpty() && m3u8Urls.isEmpty()) return null
+
+        val pinId = Regex("""/pin/(\d+)""").find(targetUrl)?.groupValues?.getOrNull(1)
+            ?: System.currentTimeMillis().toString()
+
+        val title = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("""<title>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+            ?: "Pinterest Video $pinId"
+        val cleanTitle = title.replace(" | Pinterest", "", ignoreCase = true)
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+            .trim()
+            .ifBlank { "Pinterest Video $pinId" }
+
+        val thumbnail = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+            ?.replace("&amp;", "&")
+            ?: Regex("""https://i\.pinimg\.com/[^\s"'<>\\]+\.(?:jpg|jpeg|png|webp)""", RegexOption.IGNORE_CASE)
+                .find(unescaped)?.value
+            ?: ""
+
+        val durationMs = Regex(""""duration"\s*:\s*(\d{3,8})""").find(unescaped)
+            ?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+
+        fun inferHeight(u: String): Int {
+            val lower = u.lowercase(Locale.US)
+            return when {
+                lower.contains("1080p") -> 1080
+                lower.contains("720p") || lower.contains("v_720p") -> 720
+                lower.contains("480p") -> 480
+                lower.contains("360p") -> 360
+                lower.contains("240p") -> 240
+                else -> 720
+            }
+        }
+
+        val qualities = mutableListOf<YouTubeVideoQuality>()
+        val headers = mapOf("User-Agent" to USER_AGENT, "Referer" to "https://www.pinterest.com/")
+        val seenHeights = HashSet<Int>()
+
+        // Prefer direct progressive MP4 streams (audio + video in one file)
+        val sortedMp4 = mp4Urls.sortedByDescending { u ->
+            inferHeight(u) * 10 + (if (u.contains("/mc/", ignoreCase = true)) 5 else 0)
+        }
+        var probes = 0
+        for (url in sortedMp4) {
+            val h = inferHeight(url)
+            if (!seenHeights.add(h) && qualities.isNotEmpty()) continue
+            val size = if (probes++ < MAX_HEAD_PROBES) fetchContentLength(url, headers) else 0L
+            val tier = when {
+                h >= 1080 -> "Full HD"
+                h >= 720 -> "HD"
+                else -> "SD"
+            }
+            qualities.add(
+                YouTubeVideoQuality(
+                    qualityLabel = "${h}p $tier (MP4)",
+                    height = h,
+                    format = "MP4",
+                    approximateSizeBytes = size,
+                    streamUrl = url,
+                    hasAudio = true,
+                    isExactSize = size > 0L
+                )
+            )
+        }
+
+        // Include HLS fallback if no MP4 was found
+        if (qualities.isEmpty() && m3u8Urls.isNotEmpty()) {
+            val hlsUrl = m3u8Urls.first()
+            qualities.add(
+                YouTubeVideoQuality(
+                    qualityLabel = "Original Quality (HLS)",
+                    height = 720,
+                    format = "HLS",
+                    approximateSizeBytes = 0L,
+                    streamUrl = hlsUrl,
+                    hasAudio = true,
+                    isExactSize = false
+                )
+            )
+        }
+
+        val bestUrl = qualities.firstOrNull()?.streamUrl ?: return null
+        val audioDurationSec = (durationMs / 1000L).coerceAtLeast(0L)
+        val approxM4a = if (audioDurationSec > 0L) (128L * 1000L / 8L) * audioDurationSec else 0L
+        return YouTubeVideoItem(
+            id = "pin_$pinId",
+            title = cleanTitle,
+            author = "Pinterest",
+            durationMs = durationMs,
+            viewsCount = "Pinterest",
+            thumbnailUrl = thumbnail,
+            streamUrl = bestUrl,
+            videoQualities = qualities.sortedByDescending { it.height },
+            audioQualities = listOf(
+                YouTubeAudioQuality(
+                    qualityLabel = "Pinterest Audio (M4A)",
+                    bitrateKbps = 128,
+                    format = "M4A",
+                    approximateSizeBytes = approxM4a,
+                    streamUrl = bestUrl,
+                    isExactSize = false
+                )
+            ),
+            sourceUrl = if (bestUrl.endsWith(".mp4", true) || bestUrl.contains(".mp4?", true)) bestUrl else targetUrl
+        )
     }
 
     /**
@@ -640,14 +894,18 @@ object ExtractionEngine {
             val status = YoutubeDL.getInstance().updateYoutubeDL(appCtx, YoutubeDL.UpdateChannel.STABLE)
             val ver = getInstalledVersion(appCtx)
             when (status) {
-                YoutubeDL.UpdateStatus.DONE -> "yt-dlp updated to $ver successfully!"
+                YoutubeDL.UpdateStatus.DONE -> {
+                    clearCache()
+                    "yt-dlp updated to $ver successfully!"
+                }
                 YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp is up to date ($ver)"
-                else -> "yt-dlp status: $status ($ver)"
+                else -> "OTA update error: unexpected status $status ($ver)"
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Primary OTA error, attempting resilient fallback: ${e.message}")
             try {
                 val fallbackVer = manualGitHubOtaUpdate(appCtx)
+                clearCache()
                 "yt-dlp updated to $fallbackVer successfully!"
             } catch (fallbackErr: Throwable) {
                 Log.w(TAG, "OTA update failed: ${fallbackErr.message}")
@@ -666,7 +924,8 @@ object ExtractionEngine {
             JSONObject(resp.body?.string() ?: throw IllegalStateException("Empty API response"))
         }
 
-        val tagName = apiJson.optString("tag_name", "")
+        val tagName = apiJson.optString("tag_name", "").trim()
+        if (tagName.isBlank()) throw IllegalStateException("Missing release tag")
         val assets = apiJson.optJSONArray("assets") ?: throw IllegalStateException("No release assets")
         var downloadUrl = ""
         for (i in 0 until assets.length()) {
@@ -676,12 +935,14 @@ object ExtractionEngine {
                 break
             }
         }
-        if (downloadUrl.isBlank()) throw IllegalStateException("yt-dlp binary asset not found")
+        if (downloadUrl.isBlank() || !downloadUrl.startsWith("https://", ignoreCase = true)) {
+            throw IllegalStateException("Valid HTTPS yt-dlp binary asset not found")
+        }
 
         val ytdlpDir = File(File(appCtx.noBackupFilesDir, "youtubedl-android"), "yt-dlp")
         if (!ytdlpDir.exists()) ytdlpDir.mkdirs()
         val targetBin = File(ytdlpDir, "yt-dlp")
-        val tempFile = File.createTempFile("ytdlp_ota_", ".bin", appCtx.cacheDir)
+        val tempFile = File.createTempFile("ytdlp_ota_", ".bin", ytdlpDir)
 
         try {
             val binReq = Request.Builder()
@@ -697,8 +958,11 @@ object ExtractionEngine {
                 }
             }
             if (tempFile.length() < 100_000L) throw IllegalStateException("Downloaded binary incomplete")
-            tempFile.copyTo(targetBin, overwrite = true)
-            targetBin.setExecutable(true, false)
+            tempFile.setExecutable(true, false)
+            if (!tempFile.renameTo(targetBin)) {
+                tempFile.copyTo(targetBin, overwrite = true)
+                targetBin.setExecutable(true, false)
+            }
 
             // Sync version marker used by youtubedl-android
             appCtx.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
@@ -707,9 +971,9 @@ object ExtractionEngine {
                 .putString("dlpVersionName", apiJson.optString("name", tagName))
                 .apply()
 
-            return tagName.ifBlank { "latest" }
+            return tagName
         } finally {
-            tempFile.delete()
+            if (tempFile.exists()) tempFile.delete()
         }
     }
 }

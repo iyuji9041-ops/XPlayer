@@ -15,6 +15,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
@@ -44,6 +45,8 @@ import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.Locale
@@ -51,6 +54,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class SaveFolderChoice {
     MEDIA_XPLAYER,
@@ -60,7 +64,7 @@ enum class SaveFolderChoice {
 }
 
 data class DownloadJobRequest(
-    val id: String = "job_${System.currentTimeMillis()}",
+    val id: String = MediaDownloadService.nextJobId(),
     val sourceUrl: String,
     val directStreamUrl: String,
     val title: String,
@@ -107,11 +111,15 @@ class MediaDownloadService : Service() {
         private const val TAG = "MediaDownloadService"
         private const val ACTION_START_QUEUE = "com.Shyam.xplayer.action.START_DOWNLOAD_QUEUE"
         private const val ACTION_CANCEL_ACTIVE = "com.Shyam.xplayer.action.CANCEL_ACTIVE_DOWNLOAD"
+        private const val PREFS_HISTORY = "XPlayerDownloadHistory"
+        private const val KEY_RECENT = "recent_downloads_json"
+        private const val MAX_HISTORY = 30
 
         private const val CHANNEL_PROGRESS = "xplayer_download_progress"
         private const val CHANNEL_COMPLETE = "xplayer_download_complete"
         private const val NOTIF_PROGRESS_ID = 4101
         private val completeNotifCounter = AtomicInteger(4200)
+        private val uniqueIdCounter = AtomicLong(1L)
 
         private val pendingQueue = ConcurrentLinkedQueue<DownloadJobRequest>()
         private val _uiState = MutableStateFlow(DownloadServiceState())
@@ -121,9 +129,73 @@ class MediaDownloadService : Service() {
         private var currentProcessId: String? = null
         @Volatile
         private var currentHttpCall: Call? = null
-        private val cancelRequested = AtomicBoolean(false)
+        @Volatile
+        private var activeJobCancel: AtomicBoolean? = null
+        @Volatile
+        private var historyLoaded = false
+
+        fun nextJobId(): String = "job_${System.currentTimeMillis()}_${uniqueIdCounter.getAndIncrement()}"
+
+        fun ensureHistoryLoaded(context: Context) {
+            if (historyLoaded) return
+            historyLoaded = true
+            runCatching {
+                val raw = context.applicationContext
+                    .getSharedPreferences(PREFS_HISTORY, Context.MODE_PRIVATE)
+                    .getString(KEY_RECENT, null) ?: return
+                val arr = JSONArray(raw)
+                val loaded = mutableListOf<RecentDownload>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val rawStatus = obj.optString("status", "")
+                    val cleanedStatus = if (rawStatus == "Downloading..." || rawStatus == "Queued" || rawStatus == "Starting...") {
+                        "Interrupted"
+                    } else rawStatus
+                    loaded.add(
+                        RecentDownload(
+                            id = obj.optString("id", ""),
+                            title = obj.optString("title", "Download"),
+                            format = obj.optString("format", ""),
+                            status = cleanedStatus,
+                            isSuccess = obj.optBoolean("isSuccess", false),
+                            savedUriString = obj.optString("savedUriString", "").takeIf { it.isNotBlank() },
+                            time = obj.optLong("time", System.currentTimeMillis())
+                        )
+                    )
+                }
+                if (loaded.isNotEmpty() && _uiState.value.recentDownloads.isEmpty()) {
+                    _uiState.update { it.copy(recentDownloads = loaded.take(MAX_HISTORY)) }
+                }
+            }
+        }
+
+        private fun persistHistory(context: Context, list: List<RecentDownload>) {
+            runCatching {
+                val arr = JSONArray()
+                list.take(MAX_HISTORY).forEach { item ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", item.id)
+                            put("title", item.title)
+                            put("format", item.format)
+                            put("status", item.status)
+                            put("isSuccess", item.isSuccess)
+                            put("savedUriString", item.savedUriString.orEmpty())
+                            put("time", item.time)
+                        }
+                    )
+                }
+                context.applicationContext
+                    .getSharedPreferences(PREFS_HISTORY, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_RECENT, arr.toString())
+                    .apply()
+            }
+        }
 
         fun enqueue(context: Context, request: DownloadJobRequest) {
+            val appCtx = context.applicationContext
+            ensureHistoryLoaded(appCtx)
             pendingQueue.add(request)
             _uiState.update { state ->
                 val badge = buildFeatureBadge(request)
@@ -133,30 +205,32 @@ class MediaDownloadService : Service() {
                     format = badge,
                     status = if (state.isDownloading) "Queued" else "Starting..."
                 )
+                val updatedList = (listOf(entry) + state.recentDownloads).take(MAX_HISTORY)
+                persistHistory(appCtx, updatedList)
                 state.copy(
                     queuedCount = pendingQueue.size,
-                    recentDownloads = (listOf(entry) + state.recentDownloads).take(25)
+                    recentDownloads = updatedList
                 )
             }
 
-            val intent = Intent(context, MediaDownloadService::class.java).apply {
+            val intent = Intent(appCtx, MediaDownloadService::class.java).apply {
                 action = ACTION_START_QUEUE
             }
-            ContextCompat.startForegroundService(context, intent)
+            ContextCompat.startForegroundService(appCtx, intent)
         }
 
         fun cancelActive(context: Context) {
-            cancelRequested.set(true)
+            activeJobCancel?.set(true)
             currentProcessId?.let { pid ->
                 runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
             }
             currentHttpCall?.let { call ->
                 runCatching { call.cancel() }
             }
-            val intent = Intent(context, MediaDownloadService::class.java).apply {
+            val intent = Intent(context.applicationContext, MediaDownloadService::class.java).apply {
                 action = ACTION_CANCEL_ACTIVE
             }
-            runCatching { context.startService(intent) }
+            runCatching { context.applicationContext.startService(intent) }
         }
 
         fun buildFeatureBadge(req: DownloadJobRequest): String {
@@ -199,6 +273,7 @@ class MediaDownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val workerRunning = AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var lastNotifUpdateAt = 0L
     private var lastNotifPercent = -1
 
@@ -206,13 +281,14 @@ class MediaDownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ensureHistoryLoaded(this)
         ensureChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL_ACTIVE -> {
-                cancelRequested.set(true)
+                activeJobCancel?.set(true)
                 currentProcessId?.let { pid ->
                     runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
                 }
@@ -244,7 +320,7 @@ class MediaDownloadService : Service() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        releaseLocks()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -285,28 +361,47 @@ class MediaDownloadService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "XPlayer:DownloadWakeLock").apply {
-            setReferenceCounted(false)
-            acquire(60 * 60 * 1000L) // max 1h safety timeout
+    private fun acquireLocks() {
+        if (wakeLock?.isHeld != true) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "XPlayer:DownloadWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L) // max 1h safety timeout
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "XPlayer:DownloadWifiLock")?.apply {
+                setReferenceCounted(false)
+                runCatching { acquire() }
+            }
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun releaseLocks() {
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
         wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
     }
 
     private suspend fun processQueueLoop() {
-        acquireWakeLock()
+        acquireLocks()
         try {
             while (true) {
                 val job = pendingQueue.poll() ?: break
-                cancelRequested.set(false)
+                val jobCancel = AtomicBoolean(false)
+                activeJobCancel = jobCancel
                 lastNotifUpdateAt = 0L
                 lastNotifPercent = -1
 
@@ -320,9 +415,11 @@ class MediaDownloadService : Service() {
                     )
                 }
                 updateHistoryStatus(job.id, "Downloading...", isSuccess = false)
-                executeJob(job)
+                executeJob(job, jobCancel)
+                if (activeJobCancel === jobCancel) activeJobCancel = null
             }
         } finally {
+            activeJobCancel = null
             workerRunning.set(false)
             _uiState.update {
                 it.copy(
@@ -333,7 +430,7 @@ class MediaDownloadService : Service() {
                     progressText = ""
                 )
             }
-            releaseWakeLock()
+            releaseLocks()
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -349,6 +446,7 @@ class MediaDownloadService : Service() {
                     item
                 }
             }
+            persistHistory(applicationContext, updated)
             state.copy(recentDownloads = updated)
         }
     }
@@ -448,11 +546,11 @@ class MediaDownloadService : Service() {
 
     private fun buildAudioTrackSelector(track: YouTubeAudioQuality, preferLangFilter: Boolean): String {
         val fid = track.formatId.trim()
-        val lang = track.languageCode.trim()
+        val lang = track.languageCode.trim().replace(Regex("[^a-zA-Z0-9_-]"), "")
         return when {
             preferLangFilter && fid.contains("-") && lang.isNotBlank() -> {
-                val base = fid.substringBefore("-")
-                "ba[format_id~='^($base)'][language^=$lang]"
+                val base = Regex.escape(fid.substringBefore("-"))
+                "ba[format_id~='^($base)(-|\\z)'][language^=$lang]"
             }
             fid.isNotBlank() -> fid
             lang.isNotBlank() -> "ba[language^=$lang]"
@@ -460,7 +558,13 @@ class MediaDownloadService : Service() {
         }
     }
 
-    private fun executeJob(req: DownloadJobRequest) {
+    private fun clearDirectoryContents(dir: File) {
+        dir.listFiles()?.forEach { child ->
+            runCatching { child.deleteRecursively() }
+        }
+    }
+
+    private fun executeJob(req: DownloadJobRequest, jobCancel: AtomicBoolean) {
         val sanitizedBase = req.title
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
@@ -477,7 +581,7 @@ class MediaDownloadService : Service() {
         val usesOpusOrWebm = req.selectedAudioTracks.any {
             it.format.equals("OPUS", true) || it.format.equals("WEBM", true) || it.acodec.contains("opus", true)
         }
-        val preferredVideoContainer = if (!req.isAudio && req.selectedAudioTracks.size > 1 && usesOpusOrWebm) "mkv" else "mp4"
+        val preferredVideoContainer = if (!req.isAudio && usesOpusOrWebm) "mkv" else "mp4"
         val defaultExt = if (req.isAudio) {
             if (req.audioFormat.contains("mp3", true)) "mp3" else "m4a"
         } else {
@@ -485,7 +589,7 @@ class MediaDownloadService : Service() {
         }
 
         val tempRoot = File(cacheDir, "xplayer_downloads").apply { if (!exists()) mkdirs() }
-        val jobDir = File(tempRoot, "job_${System.currentTimeMillis()}").apply { mkdirs() }
+        val jobDir = File(tempRoot, "${req.id}_${uniqueIdCounter.getAndIncrement()}").apply { mkdirs() }
         var lastErrorMsg = ""
 
         try {
@@ -493,20 +597,23 @@ class MediaDownloadService : Service() {
             val ffmpegExec = ExtractionEngine.resolveFfmpegExecutable(applicationContext)
 
             val targetUrl = req.sourceUrl.ifBlank { req.directStreamUrl }
+            val isPinterest = ExtractionEngine.isPinterestUrl(targetUrl) || ExtractionEngine.isPinterestUrl(req.directStreamUrl)
             var downloadedMediaFile: File? = null
             var downloadedSubFile: File? = null
 
-            fun createRequest(withThumbnail: Boolean): YoutubeDLRequest {
+            fun createRequest(withThumbnail: Boolean, includeSubtitles: Boolean = true): YoutubeDLRequest {
                 return YoutubeDLRequest(targetUrl).apply {
                     addOption("-o", "${jobDir.absolutePath}/media.%(ext)s")
                     addOption("--no-mtime")
                     addOption("--no-playlist")
                     addOption("--socket-timeout", "30")
-                    addOption("--retries", "3")
-                    addOption("--fragment-retries", "3")
+                    addOption("--retries", "5")
+                    addOption("--fragment-retries", "5")
                     addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                    addOption("--no-check-certificates")
                     addOption("--geo-bypass")
+                    if (isPinterest) {
+                        addOption("--referer", "https://www.pinterest.com/")
+                    }
 
                     if (ffmpegExec != null) {
                         addOption("--ffmpeg-location", ffmpegExec.absolutePath)
@@ -552,29 +659,30 @@ class MediaDownloadService : Service() {
                             tracks.isNotEmpty() && !req.hasAudioInVideoFormat && req.formatId.isNotBlank() -> req.formatId
                             tracks.isNotEmpty() && req.targetHeight > 0 -> "bestvideo[height<=${req.targetHeight}]"
                             tracks.isNotEmpty() -> "bestvideo"
-                            req.formatId.isNotBlank() && req.hasAudioInVideoFormat -> req.formatId
                             req.formatId.isNotBlank() -> req.formatId
                             req.targetHeight > 0 -> "bestvideo[height<=${req.targetHeight}][ext=mp4]"
                             else -> "bestvideo[ext=mp4]"
                         }
 
+                        val heightClause = if (req.targetHeight > 0) "[height<=${req.targetHeight}]" else ""
                         val formatExpr = when {
-                            tracks.isNotEmpty() -> {
+                            tracks.isNotEmpty() && !req.hasAudioInVideoFormat -> {
                                 val filterAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = true) }
                                 val idAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = false) }
-                                val fallbackHeight = if (req.targetHeight > 0) {
-                                    "bestvideo[height<=${req.targetHeight}]+ba/best[height<=${req.targetHeight}]/best"
-                                } else {
-                                    "bestvideo+ba/best"
-                                }
-                                "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/$vAtom+ba/$fallbackHeight"
+                                val fallback = "bestvideo$heightClause+ba/best$heightClause/best"
+                                "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/$vAtom+ba/$fallback"
+                            }
+                            tracks.size > 1 && req.hasAudioInVideoFormat -> {
+                                val filterAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = true) }
+                                val idAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = false) }
+                                "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/bestvideo$heightClause+ba/best$heightClause/best"
                             }
                             req.formatId.isNotBlank() && req.hasAudioInVideoFormat ->
-                                "${req.formatId}/best[height<=${req.targetHeight}]/best"
+                                "${req.formatId}/best$heightClause/best"
                             req.formatId.isNotBlank() && !req.hasAudioInVideoFormat ->
-                                "${req.formatId}+bestaudio[ext=m4a]/${req.formatId}+bestaudio/bestvideo[height<=${req.targetHeight}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${req.targetHeight}]+bestaudio/best[height<=${req.targetHeight}]/best"
+                                "${req.formatId}+bestaudio[ext=m4a]/${req.formatId}+bestaudio/bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
                             req.targetHeight > 0 ->
-                                "bestvideo[height<=${req.targetHeight}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${req.targetHeight}]+bestaudio/best[height<=${req.targetHeight}]/best"
+                                "bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
                             else ->
                                 "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
                         }
@@ -582,7 +690,7 @@ class MediaDownloadService : Service() {
                         addOption("-f", formatExpr)
                         addOption("--merge-output-format", preferredVideoContainer)
 
-                        if (req.selectedSubtitles.isNotEmpty()) {
+                        if (includeSubtitles && req.selectedSubtitles.isNotEmpty()) {
                             val subLangs = req.selectedSubtitles.joinToString(",") { it.languageCode }
                             addOption("--write-subs")
                             addOption("--write-auto-subs")
@@ -594,12 +702,14 @@ class MediaDownloadService : Service() {
                 }
             }
 
-            fun runYtDlpAttempt(withThumbnail: Boolean) {
-                val processId = "dl_${System.currentTimeMillis()}"
+            fun runYtDlpAttempt(withThumbnail: Boolean, includeSubtitles: Boolean = true) {
+                if (jobCancel.get()) return
+                val processId = "dl_${System.currentTimeMillis()}_${uniqueIdCounter.getAndIncrement()}"
                 currentProcessId = processId
                 try {
-                    val request = createRequest(withThumbnail)
+                    val request = createRequest(withThumbnail, includeSubtitles)
                     YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+                        if (jobCancel.get()) return@execute
                         if (!line.isNullOrBlank() && line.contains("ERROR:", ignoreCase = true)) {
                             lastErrorMsg = line.substringAfter("ERROR:").trim()
                         }
@@ -639,22 +749,8 @@ class MediaDownloadService : Service() {
                         lastErrorMsg = ytdlError.message ?: "yt-dlp failed"
                     }
                 } finally {
-                    currentProcessId = null
+                    if (currentProcessId == processId) currentProcessId = null
                 }
-            }
-
-            runYtDlpAttempt(withThumbnail = req.embedThumbnail)
-
-            if (cancelRequested.get()) {
-                updateHistoryStatus(req.id, "Cancelled", isSuccess = false)
-                postCompletionNotification(
-                    title = "Download Cancelled",
-                    message = req.title,
-                    isSuccess = false,
-                    playableUri = null,
-                    mediaTitle = req.title
-                )
-                return
             }
 
             fun resolveJobOutputFiles(): File? {
@@ -667,7 +763,10 @@ class MediaDownloadService : Service() {
                 if (mergedProper != null) {
                     if (req.isAudio) return mergedProper
                     val trackInfo = inspectMediaTracks(mergedProper)
-                    if (trackInfo.hasAudio || produced.size == 1 && req.hasAudioInVideoFormat) {
+                    // Accept if audio verified, OR if this is the sole merged output file
+                    // (Android MediaExtractor can fail on valid FFmpeg-muxed MKV/VP9/Opus files)
+                    val onlyMergedFile = produced.size == 1
+                    if (trackInfo.hasAudio || (onlyMergedFile && !trackInfo.hasVideo) || (onlyMergedFile && req.hasAudioInVideoFormat)) {
                         return mergedProper
                     }
                 }
@@ -682,24 +781,42 @@ class MediaDownloadService : Service() {
 
                     if (videoPart != null && audioParts.isNotEmpty()) {
                         val muxOut = File(jobDir, "media_muxed.mp4")
-                        if (muxTracksWithMediaMuxer(videoPart, audioParts, muxOut) && muxOut.exists() && muxOut.length() > 0L) {
+                        if (muxTracksWithMediaMuxer(videoPart, audioParts, muxOut, jobCancel) && muxOut.exists() && muxOut.length() > 0L) {
                             return muxOut
                         }
                     }
 
-                    // If single non-fragment file already has audio (e.g., progressive 360p)
+                    // If single non-fragment file already has audio (e.g., progressive 360p / Pinterest MP4)
                     return inspected.firstOrNull { (_, info) -> info.hasVideo && info.hasAudio }?.first
+                        ?: mergedProper?.takeIf { produced.size == 1 }
                 }
 
                 return mergedProper ?: produced.firstOrNull()
             }
 
+            runYtDlpAttempt(withThumbnail = req.embedThumbnail, includeSubtitles = true)
+
+            if (jobCancel.get()) {
+                updateHistoryStatus(req.id, "Cancelled", isSuccess = false)
+                postCompletionNotification(
+                    title = "Download Cancelled",
+                    message = req.title,
+                    isSuccess = false,
+                    playableUri = null,
+                    mediaTitle = req.title
+                )
+                return
+            }
+
             downloadedMediaFile = resolveJobOutputFiles()
 
-            // If thumbnail conversion/embedding failed before merging and produced no playable muxed file, retry once without thumbnail embed
-            if (downloadedMediaFile == null && req.embedThumbnail && !cancelRequested.get()) {
+            // Retry once cleanly without thumbnail/sub embed if attempt 1 produced no usable merged file
+            if (downloadedMediaFile == null && (req.embedThumbnail || req.selectedSubtitles.isNotEmpty()) && !jobCancel.get()) {
                 lastErrorMsg = ""
-                runYtDlpAttempt(withThumbnail = false)
+                clearDirectoryContents(jobDir)
+                _uiState.update { it.copy(progressText = "Retrying download...") }
+                postThrottledProgressNotification(req, 0, "Retrying download...", true)
+                runYtDlpAttempt(withThumbnail = false, includeSubtitles = false)
                 downloadedMediaFile = resolveJobOutputFiles()
             }
 
@@ -708,14 +825,16 @@ class MediaDownloadService : Service() {
                 f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("srt", "vtt")
             }
 
-            // Direct progressive HTTP stream fallback only if yt-dlp produced nothing and no trim/multi-audio was needed
+            // Direct progressive HTTP stream fallback (includes direct Pinterest v1.pinimg.com MP4 links)
+            val isDirectMp4OrAudio = req.directStreamUrl.startsWith("http", ignoreCase = true) &&
+                !req.directStreamUrl.contains(".m3u8", ignoreCase = true) &&
+                !req.directStreamUrl.contains(".mpd", ignoreCase = true)
             if (downloadedMediaFile == null &&
+                !jobCancel.get() &&
                 !isTrimmed &&
                 req.selectedAudioTracks.size <= 1 &&
-                req.directStreamUrl.startsWith("http") &&
-                !req.directStreamUrl.contains(".m3u8") &&
-                !req.directStreamUrl.contains(".mpd") &&
-                (req.isAudio || req.hasAudioInVideoFormat)
+                isDirectMp4OrAudio &&
+                (req.isAudio || req.hasAudioInVideoFormat || isPinterest)
             ) {
                 _uiState.update { it.copy(progressText = "Downloading direct stream...") }
                 postThrottledProgressNotification(req, 0, "Downloading direct stream...", true)
@@ -725,12 +844,15 @@ class MediaDownloadService : Service() {
                     .connectTimeout(20, TimeUnit.SECONDS)
                     .readTimeout(60, TimeUnit.SECONDS)
                     .followRedirects(true)
+                    .followSslRedirects(true)
                     .build()
-                val httpReq = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url(req.directStreamUrl)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                    .build()
-                val call = client.newCall(httpReq)
+                if (isPinterest) {
+                    reqBuilder.header("Referer", "https://www.pinterest.com/")
+                }
+                val call = client.newCall(reqBuilder.build())
                 currentHttpCall = call
                 try {
                     call.execute().use { resp ->
@@ -742,7 +864,7 @@ class MediaDownloadService : Service() {
                                 fallbackFile.outputStream().use { output ->
                                     val buffer = ByteArray(32 * 1024)
                                     var read = input.read(buffer)
-                                    while (read != -1 && !cancelRequested.get()) {
+                                    while (read != -1 && !jobCancel.get()) {
                                         output.write(buffer, 0, read)
                                         bytesCopied += read
                                         if (totalBytes > 0L) {
@@ -755,7 +877,7 @@ class MediaDownloadService : Service() {
                                     }
                                 }
                             }
-                            if (!cancelRequested.get() && fallbackFile.exists() && fallbackFile.length() > 0L) {
+                            if (!jobCancel.get() && fallbackFile.exists() && fallbackFile.length() > 0L) {
                                 downloadedMediaFile = fallbackFile
                             }
                         } else {
@@ -765,11 +887,11 @@ class MediaDownloadService : Service() {
                 } catch (httpErr: Throwable) {
                     if (lastErrorMsg.isBlank()) lastErrorMsg = httpErr.message ?: "Stream error"
                 } finally {
-                    currentHttpCall = null
+                    if (currentHttpCall === call) currentHttpCall = null
                 }
             }
 
-            if (cancelRequested.get()) {
+            if (jobCancel.get()) {
                 updateHistoryStatus(req.id, "Cancelled", isSuccess = false)
                 postCompletionNotification(
                     title = "Download Cancelled",
@@ -797,8 +919,8 @@ class MediaDownloadService : Service() {
                 )
 
                 if (saveResult != null) {
-                    val (savedLocation, playableUri) = saveResult
-                    val subNote = if (subFile != null || (req.selectedSubtitles.isNotEmpty() && !req.isAudio)) " (with CC)" else ""
+                    val (savedLocation, playableUri, subSaved) = saveResult
+                    val subNote = if (subSaved) " (with CC)" else ""
                     updateHistoryStatus(
                         jobId = req.id,
                         status = "Saved to $savedLocation$subNote",
@@ -870,7 +992,22 @@ class MediaDownloadService : Service() {
         return TrackInspection(hasVideo = hasVideo, hasAudio = hasAudio)
     }
 
-    private fun muxTracksWithMediaMuxer(videoFile: File, audioFiles: List<File>, outputFile: File): Boolean {
+    private fun isMp4MuxerCompatibleMime(mime: String): Boolean {
+        return mime == "video/avc" ||
+            mime == "video/hevc" ||
+            mime == "video/mp4v-es" ||
+            mime == "video/3gpp" ||
+            mime == "audio/mp4a-latm" ||
+            mime == "audio/3gpp" ||
+            mime == "audio/amr-wb"
+    }
+
+    private fun muxTracksWithMediaMuxer(
+        videoFile: File,
+        audioFiles: List<File>,
+        outputFile: File,
+        jobCancel: AtomicBoolean
+    ): Boolean {
         val muxer = try {
             MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         } catch (e: Throwable) {
@@ -886,7 +1023,7 @@ class MediaDownloadService : Service() {
             for (i in 0 until videoExtractor.trackCount) {
                 val fmt = videoExtractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/")) {
+                if (mime.startsWith("video/") && isMp4MuxerCompatibleMime(mime)) {
                     videoExtractor.selectTrack(i)
                     val outTrackIdx = muxer.addTrack(fmt)
                     extractors.add(videoExtractor to outTrackIdx)
@@ -908,7 +1045,7 @@ class MediaDownloadService : Service() {
                     for (i in 0 until audioExtractor.trackCount) {
                         val fmt = audioExtractor.getTrackFormat(i)
                         val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                        if (mime.startsWith("audio/")) {
+                        if (mime.startsWith("audio/") && isMp4MuxerCompatibleMime(mime)) {
                             audioExtractor.selectTrack(i)
                             val outTrackIdx = muxer.addTrack(fmt)
                             extractors.add(audioExtractor to outTrackIdx)
@@ -931,21 +1068,42 @@ class MediaDownloadService : Service() {
             muxer.start()
             started = true
 
-            val buffer = ByteBuffer.allocate(1024 * 1024)
+            var buffer = ByteBuffer.allocate(1024 * 1024)
             val bufferInfo = MediaCodec.BufferInfo()
             for ((extractor, outTrackIdx) in extractors) {
-                while (!cancelRequested.get()) {
-                    val sampleSize = extractor.readSampleData(buffer, 0)
+                var lastPtsUs = Long.MIN_VALUE
+                while (!jobCancel.get()) {
+                    var sampleSize = try {
+                        extractor.readSampleData(buffer, 0)
+                    } catch (_: IllegalArgumentException) {
+                        val bigger = buffer.capacity() * 2
+                        if (bigger > 16 * 1024 * 1024) break
+                        buffer = ByteBuffer.allocate(bigger)
+                        extractor.readSampleData(buffer, 0)
+                    }
                     if (sampleSize < 0) break
+                    val rawPts = extractor.sampleTime
+                    if (rawPts < 0L) {
+                        extractor.advance()
+                        continue
+                    }
+                    val safePts = if (lastPtsUs != Long.MIN_VALUE && rawPts < lastPtsUs) lastPtsUs else rawPts
+                    lastPtsUs = safePts
+
+                    val extFlags = extractor.sampleFlags
+                    var codecFlags = 0
+                    if ((extFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    }
                     bufferInfo.offset = 0
                     bufferInfo.size = sampleSize
-                    bufferInfo.presentationTimeUs = extractor.sampleTime
-                    bufferInfo.flags = extractor.sampleFlags
+                    bufferInfo.presentationTimeUs = safePts
+                    bufferInfo.flags = codecFlags
                     muxer.writeSampleData(outTrackIdx, buffer, bufferInfo)
                     extractor.advance()
                 }
             }
-            true
+            !jobCancel.get()
         } catch (e: Throwable) {
             Log.w(TAG, "MediaMuxer merge error: ${e.message}", e)
             runCatching { outputFile.delete() }
@@ -986,6 +1144,23 @@ class MediaDownloadService : Service() {
         }
     }
 
+    private fun subtitleMime(subFile: File): String {
+        return when (subFile.extension.lowercase()) {
+            "vtt" -> "text/vtt"
+            else -> "application/x-subrip"
+        }
+    }
+
+    private fun recordCustomDownloadPath(path: String) {
+        val prefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+        val updatedSet = HashSet(prefs.getStringSet("custom_download_paths", emptySet()) ?: emptySet())
+        updatedSet.add(path)
+        prefs.edit()
+            .putString("custom_download_path", path)
+            .putStringSet("custom_download_paths", updatedSet)
+            .apply()
+    }
+
     private fun saveFileToChosenFolder(
         srcFile: File,
         displayName: String,
@@ -993,44 +1168,67 @@ class MediaDownloadService : Service() {
         folderChoice: SaveFolderChoice,
         customTreeUri: Uri? = null,
         subtitleFile: File? = null
-    ): Pair<String, String?>? {
+    ): Triple<String, String?, Boolean>? {
         val mime = mimeForFileName(displayName, isAudio)
 
         if (folderChoice == SaveFolderChoice.CUSTOM_TREE && customTreeUri != null) {
             val resolvedDir = resolvePrimaryTreePath(customTreeUri)
-            if (resolvedDir != null && (resolvedDir.exists() || resolvedDir.mkdirs()) && resolvedDir.canWrite()) {
-                val dest = File(resolvedDir, displayName)
-                srcFile.copyTo(dest, overwrite = true)
-                if (subtitleFile != null && subtitleFile.exists()) {
-                    val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                    subtitleFile.copyTo(File(resolvedDir, subName), overwrite = true)
-                }
-                getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
-                    .edit().putString("custom_download_path", resolvedDir.absolutePath).apply()
-                MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), null, null)
-                return (resolvedDir.name.ifBlank { "Custom Folder" }) to Uri.fromFile(dest).toString()
+            if (resolvedDir != null) {
+                val directResult = runCatching {
+                    if ((resolvedDir.exists() || resolvedDir.mkdirs()) && resolvedDir.canWrite()) {
+                        val dest = File(resolvedDir, displayName)
+                        srcFile.copyTo(dest, overwrite = true)
+                        var subSaved = false
+                        if (subtitleFile != null && subtitleFile.exists()) {
+                            subSaved = runCatching {
+                                val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                                subtitleFile.copyTo(File(resolvedDir, subName), overwrite = true)
+                                true
+                            }.getOrDefault(false)
+                        }
+                        recordCustomDownloadPath(resolvedDir.absolutePath)
+                        MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), null, null)
+                        Triple(resolvedDir.name.ifBlank { "Custom Folder" }, dest.absolutePath, subSaved)
+                    } else null
+                }.onFailure {
+                    Log.w(TAG, "Direct custom folder copy failed, falling back to SAF: ${it.message}")
+                }.getOrNull()
+                if (directResult != null) return directResult
             }
 
+            var createdUri: Uri? = null
             return try {
                 val parentDocId = DocumentsContract.getTreeDocumentId(customTreeUri)
                 val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(customTreeUri, parentDocId)
-                val createdUri = DocumentsContract.createDocument(contentResolver, parentDocUri, mime, displayName)
+                createdUri = DocumentsContract.createDocument(contentResolver, parentDocUri, mime, displayName)
                 if (createdUri != null) {
-                    contentResolver.openOutputStream(createdUri)?.use { out ->
+                    val outStream = contentResolver.openOutputStream(createdUri)
+                        ?: throw IllegalStateException("Cannot open SAF output stream")
+                    outStream.use { out ->
                         srcFile.inputStream().use { inp -> inp.copyTo(out) }
                     }
+                    var subSaved = false
                     if (subtitleFile != null && subtitleFile.exists()) {
-                        val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                        val subUri = DocumentsContract.createDocument(contentResolver, parentDocUri, "application/x-subrip", subName)
-                        if (subUri != null) {
-                            contentResolver.openOutputStream(subUri)?.use { out ->
-                                subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
-                            }
-                        }
+                        subSaved = runCatching {
+                            val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                            val subUri = DocumentsContract.createDocument(
+                                contentResolver,
+                                parentDocUri,
+                                subtitleMime(subtitleFile),
+                                subName
+                            )
+                            if (subUri != null) {
+                                contentResolver.openOutputStream(subUri)?.use { out ->
+                                    subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
+                                }
+                                true
+                            } else false
+                        }.getOrDefault(false)
                     }
-                    "Custom Folder" to createdUri.toString()
+                    Triple("Custom Folder", createdUri.toString(), subSaved)
                 } else null
             } catch (e: Exception) {
+                createdUri?.let { runCatching { DocumentsContract.deleteDocument(contentResolver, it) } }
                 Log.w(TAG, "SAF save error: ${e.message}")
                 null
             }
@@ -1082,39 +1280,66 @@ class MediaDownloadService : Service() {
                 }
                 val uri = contentResolver.insert(collection, values)
                 if (uri != null) {
-                    contentResolver.openOutputStream(uri)?.use { out ->
-                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                    try {
+                        val outStream = contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Cannot open MediaStore output stream")
+                        outStream.use { out ->
+                            srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                        values.clear()
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                    } catch (writeErr: Throwable) {
+                        runCatching { contentResolver.delete(uri, null, null) }
+                        throw writeErr
                     }
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    contentResolver.update(uri, values, null, null)
 
+                    // Save external subtitle separately so subtitle issues never fail an already-saved video
+                    var subSaved = false
                     if (subtitleFile != null && subtitleFile.exists()) {
-                        val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                        val subValues = ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, subName)
-                            put(MediaStore.MediaColumns.MIME_TYPE, "application/x-subrip")
-                            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                        }
-                        contentResolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), subValues)?.let { subUri ->
-                            contentResolver.openOutputStream(subUri)?.use { out ->
-                                subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
+                        subSaved = runCatching {
+                            val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                            // MediaStore.Downloads ONLY accepts Download/* as RELATIVE_PATH on Android 11+
+                            val subRelPath = if (relPath.startsWith("Download")) relPath else "Download/XPlayer"
+                            val subValues = ContentValues().apply {
+                                put(MediaStore.MediaColumns.DISPLAY_NAME, subName)
+                                put(MediaStore.MediaColumns.MIME_TYPE, subtitleMime(subtitleFile))
+                                put(MediaStore.MediaColumns.RELATIVE_PATH, subRelPath)
                             }
-                        }
+                            val subUri = contentResolver.insert(
+                                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                                subValues
+                            ) ?: return@runCatching false
+                            try {
+                                val subOut = contentResolver.openOutputStream(subUri)
+                                    ?: throw IllegalStateException("Cannot open subtitle stream")
+                                subOut.use { out ->
+                                    subtitleFile.inputStream().use { inp -> inp.copyTo(out) }
+                                }
+                                true
+                            } catch (subErr: Throwable) {
+                                runCatching { contentResolver.delete(subUri, null, null) }
+                                false
+                            }
+                        }.getOrDefault(false)
                     }
-                    return relPath to uri.toString()
+                    return Triple(relPath, uri.toString(), subSaved)
                 }
             }
 
             if (!targetDir.exists()) targetDir.mkdirs()
             val dest = File(targetDir, displayName)
             srcFile.copyTo(dest, overwrite = true)
+            var subSaved = false
             if (subtitleFile != null && subtitleFile.exists()) {
-                val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
-                subtitleFile.copyTo(File(targetDir, subName), overwrite = true)
+                subSaved = runCatching {
+                    val subName = displayName.substringBeforeLast('.') + "." + subtitleFile.extension
+                    subtitleFile.copyTo(File(targetDir, subName), overwrite = true)
+                    true
+                }.getOrDefault(false)
             }
             MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), null, null)
-            relPath to Uri.fromFile(dest).toString()
+            Triple(relPath, dest.absolutePath, subSaved)
         } catch (e: Exception) {
             Log.w(TAG, "Saving media error: ${e.message}")
             null

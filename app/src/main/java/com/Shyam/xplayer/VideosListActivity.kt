@@ -29,6 +29,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.Shyam.xplayer.util.DeleteTarget
@@ -73,7 +74,7 @@ class VideosListActivity : AppCompatActivity() {
     private lateinit var rootLayout: View
 
     private var isSelectionMode = false
-    private var hasLoadedOnce = false
+    private var skipNextResumeLoad = false
     private var folderId: String? = null
     private var folderName: String = "Videos"
 
@@ -168,7 +169,7 @@ class VideosListActivity : AppCompatActivity() {
         setupSelectionActions()
 
         if (folderId != null) {
-            hasLoadedOnce = true
+            skipNextResumeLoad = true
             loadVideos(folderId!!)
         }
     }
@@ -182,8 +183,8 @@ class VideosListActivity : AppCompatActivity() {
         super.onResume()
         applyThemePalette()
         if (folderId != null) {
-            if (!hasLoadedOnce) {
-                hasLoadedOnce = true
+            if (skipNextResumeLoad) {
+                skipNextResumeLoad = false
             } else {
                 loadVideos(folderId!!)
             }
@@ -252,14 +253,18 @@ class VideosListActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnSelectAll).setOnClickListener {
-            val allSelected = selectedItems.size == filteredVideosList.size
+            val allSelected = filteredVideosList.isNotEmpty() && filteredVideosList.all { it.isSelected }
             selectedItems.clear()
             for (v in filteredVideosList) {
                 v.isSelected = !allSelected
                 if (!allSelected) selectedItems.add(v)
             }
-            updateSelectionBar()
-            videoAdapter.notifyDataSetChanged()
+            if (selectedItems.isEmpty()) {
+                exitSelectionMode()
+            } else {
+                updateSelectionBar()
+                videoAdapter.notifyDataSetChanged()
+            }
         }
 
         findViewById<ImageButton>(R.id.btnDeleteSelected).setOnClickListener {
@@ -315,23 +320,31 @@ class VideosListActivity : AppCompatActivity() {
 
     private fun requestDeleteVideos(toDelete: List<VideoFile>) {
         if (toDelete.isEmpty()) return
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val targets = toDelete.map { DeleteTarget(mediaStoreId = it.id, filePath = it.path, isAudio = false) }
             val outcome = MediaDeleteHelper.deleteTargets(this@VideosListActivity, targets)
 
             withContext(Dispatchers.Main) {
                 val deletedPathSet = outcome.deletedPaths.toHashSet()
                 if (deletedPathSet.isNotEmpty()) {
+                    for (p in deletedPathSet) {
+                        PlaybackProgressStore.clearProgress(this@VideosListActivity, p)
+                    }
                     allVideosList.removeAll { deletedPathSet.contains(it.path) }
                     filteredVideosList.removeAll { deletedPathSet.contains(it.path) }
+                    selectedItems.removeAll { deletedPathSet.contains(it.path) }
                 }
 
                 if (outcome.pendingIntentSender != null) {
+                    if (deletedPathSet.isNotEmpty()) {
+                        tvVideoCount.text = if (allVideosList.size == 1) "1 video" else "${allVideosList.size} videos"
+                        videoAdapter.notifyDataSetChanged()
+                    }
                     pendingDeleteVideos = toDelete.filter { !deletedPathSet.contains(it.path) }
                     MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
                 } else if (outcome.deletedImmediately) {
                     if (isSelectionMode) exitSelectionMode()
-                    tvVideoCount.text = "${allVideosList.size} videos"
+                    tvVideoCount.text = if (allVideosList.size == 1) "1 video" else "${allVideosList.size} videos"
                     videoAdapter.notifyDataSetChanged()
                     Toast.makeText(
                         this@VideosListActivity,
@@ -393,7 +406,7 @@ class VideosListActivity : AppCompatActivity() {
             return
         }
 
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val srcFile = File(video.path)
             if (!srcFile.exists()) {
                 withContext(Dispatchers.Main) {
@@ -402,8 +415,7 @@ class VideosListActivity : AppCompatActivity() {
                 return@launch
             }
 
-            val vaultDir = VaultSecurityManager.getVaultDirectory(this@VideosListActivity)
-            val destFile = File(vaultDir, "${video.name}.enc")
+            val destFile = VaultSecurityManager.createUniqueVaultFile(this@VideosListActivity, video.name)
             try {
                 VaultSecurityManager.encryptFile(srcFile, destFile)
                 val outcome = MediaDeleteHelper.deleteTargets(
@@ -413,16 +425,29 @@ class VideosListActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     if (outcome.pendingIntentSender != null) {
                         pendingDeleteVideos = listOf(video)
+                        Toast.makeText(
+                            this@VideosListActivity,
+                            "Encrypted to Vault. Confirm delete to remove original.",
+                            Toast.LENGTH_LONG
+                        ).show()
                         MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
-                    } else {
+                    } else if (outcome.deletedImmediately) {
+                        PlaybackProgressStore.clearProgress(this@VideosListActivity, video.path)
                         allVideosList.remove(video)
                         filteredVideosList.remove(video)
                         videoAdapter.notifyDataSetChanged()
-                        tvVideoCount.text = "${allVideosList.size} videos"
+                        tvVideoCount.text = if (allVideosList.size == 1) "1 video" else "${allVideosList.size} videos"
+                        Toast.makeText(this@VideosListActivity, "Video secured inside Private Vault", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(
+                            this@VideosListActivity,
+                            "Copied to Vault, but could not remove original file.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
-                    Toast.makeText(this@VideosListActivity, "Video secured inside Private Vault", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
+                runCatching { if (destFile.exists()) destFile.delete() }
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@VideosListActivity, "Failed encrypting: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
@@ -431,7 +456,7 @@ class VideosListActivity : AppCompatActivity() {
     }
 
     private fun loadVideos(folderId: String) {
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val loaded = ArrayList<VideoFile>()
             val projection = arrayOf(
                 MediaStore.Video.Media._ID,
@@ -493,7 +518,13 @@ class VideoAdapter(
 ) : RecyclerView.Adapter<VideoAdapter.VideoViewHolder>() {
 
     companion object {
-        private val thumbCache = object : LruCache<String, Bitmap>(40) {}
+        private val maxThumbCacheBytes = minOf(
+            24 * 1024 * 1024,
+            (Runtime.getRuntime().maxMemory() / 8L).toInt().coerceAtLeast(4 * 1024 * 1024)
+        )
+        private val thumbCache = object : LruCache<String, Bitmap>(maxThumbCacheBytes) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+        }
         private val thumbDispatcher = Dispatchers.IO.limitedParallelism(2)
         private var thumbScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + thumbDispatcher)
 
@@ -555,7 +586,7 @@ class VideoAdapter(
             } else {
                 "Unfinished • Resume $timeStr"
             }
-            holder.tvResumeBadge.setTextColor(Color.WHITE)
+            holder.tvResumeBadge.setTextColor(if (palette.isLight) palette.textPrimaryInt else Color.WHITE)
 
             // Highlight the entire unfinished video card clearly in prototype pill style
             val density = context.resources.displayMetrics.density
@@ -575,7 +606,10 @@ class VideoAdapter(
             val cardBg = GradientDrawable().apply {
                 setColor(palette.cardInt)
                 cornerRadius = 22f * density
-                setStroke((1f * density).toInt(), Color.parseColor("#262636"))
+                setStroke(
+                    (1f * density).toInt(),
+                    Color.parseColor(if (palette.isLight) "#D4DCE8" else "#262636")
+                )
             }
             holder.root.background = cardBg
         }
@@ -598,15 +632,28 @@ class VideoAdapter(
                 thumbScope.launch {
                     var bitmap: Bitmap? = null
                     var durMs = video.durationMs
+                    var mmr: FFmpegMediaMetadataRetriever? = null
                     try {
-                        val mmr = FFmpegMediaMetadataRetriever()
+                        mmr = FFmpegMediaMetadataRetriever()
                         mmr.setDataSource(video.path)
                         val durStr = mmr.extractMetadata(FFmpegMediaMetadataRetriever.METADATA_KEY_DURATION)
                         val extracted = durStr?.toLongOrNull() ?: 0L
                         if (extracted > 0L) durMs = extracted
-                        bitmap = mmr.getFrameAtTime(2_000_000, FFmpegMediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        mmr.release()
+                        val rawBitmap = mmr.getFrameAtTime(2_000_000, FFmpegMediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (rawBitmap != null) {
+                            val maxWidth = 320
+                            bitmap = if (rawBitmap.width > maxWidth && rawBitmap.height > 0) {
+                                val targetH = ((rawBitmap.height.toFloat() / rawBitmap.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
+                                val scaled = Bitmap.createScaledBitmap(rawBitmap, maxWidth, targetH, true)
+                                if (scaled !== rawBitmap) rawBitmap.recycle()
+                                scaled
+                            } else {
+                                rawBitmap
+                            }
+                        }
                     } catch (_: Exception) {
+                    } finally {
+                        runCatching { mmr?.release() }
                     }
                     if (bitmap != null) {
                         thumbCache.put(video.path, bitmap)

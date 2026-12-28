@@ -49,6 +49,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.Shyam.xplayer.audio.AudioPlaybackService
@@ -56,7 +57,6 @@ import com.Shyam.xplayer.audio.ExternalPlaybackController
 import com.Shyam.xplayer.music.MusicPlayerManager
 import com.Shyam.xplayer.util.PlaybackProgressStore
 import com.bumptech.glide.Glide
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -90,8 +90,17 @@ class PlayerActivity : AppCompatActivity() {
     private val settingsVersionState = mutableIntStateOf(0)
     private var areViewsAttached = false
 
+    private var isVaultTemp = false
+    private var vaultTempFileToDelete: File? = null
+    private var hasExplicitTitle = false
+
     private var appliedSubtitleSizeIndex = -1
     private var appliedFastSeek: Boolean? = null
+    private var appliedAudioBoost: Boolean? = null
+    private var appliedAudioDelayMs: Long? = null
+    private var appliedSpeedIndex: Int = -1
+    private var isDucked = false
+    private var preDuckVolume = 100
     private var currentVideoPath: String? = null
 
     private val sleepHandler = Handler(Looper.getMainLooper())
@@ -131,6 +140,20 @@ class PlayerActivity : AppCompatActivity() {
         override fun isPlaying(): Boolean = vlcPlayer?.isPlaying == true
         override fun getDurationMs(): Long = vlcPlayer?.length ?: 0L
         override fun getPositionMs(): Long = vlcPlayer?.time ?: 0L
+        override fun getPlaybackSpeed(): Float = vlcPlayer?.rate ?: 1.0f
+        override fun setDucking(ducked: Boolean) {
+            runOnUiThread {
+                val player = vlcPlayer ?: return@runOnUiThread
+                if (ducked && !isDucked) {
+                    preDuckVolume = player.volume.coerceAtLeast(100)
+                    isDucked = true
+                    player.volume = (preDuckVolume * 0.25f).toInt().coerceAtLeast(20)
+                } else if (!ducked && isDucked) {
+                    isDucked = false
+                    player.volume = preDuckVolume
+                }
+            }
+        }
         override fun togglePlayPause() {
             runOnUiThread {
                 if (vlcPlayer?.isPlaying == true) vlcPlayer?.pause() else vlcPlayer?.play()
@@ -221,6 +244,12 @@ class PlayerActivity : AppCompatActivity() {
             }
         })
 
+        isVaultTemp = intent.getBooleanExtra("is_vault_temp", false)
+        hasExplicitTitle = !intent.getStringExtra("video_title").isNullOrBlank()
+        if (isVaultTemp) {
+            intent.getStringExtra("video_uri")?.let { vaultTempFileToDelete = File(it) }
+        }
+
         setupPinchToZoom()
         setupPlayer()
         setupRealButtonLogic()
@@ -243,6 +272,18 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun resetZoomAndPan() {
+        currentScale = 1.0f
+        panX = 0f
+        panY = 0f
+        if (::videoLayout.isInitialized) {
+            videoLayout.scaleX = 1.0f
+            videoLayout.scaleY = 1.0f
+            videoLayout.translationX = 0f
+            videoLayout.translationY = 0f
+        }
+    }
+
     private fun setupPinchToZoom() {
         val osdFeedback = findViewById<TextView>(R.id.osd_feedback_text)
 
@@ -253,6 +294,12 @@ class PlayerActivity : AppCompatActivity() {
 
                 videoLayout.scaleX = currentScale
                 videoLayout.scaleY = currentScale
+                if (currentScale <= 1.0f) {
+                    panX = 0f
+                    panY = 0f
+                    videoLayout.translationX = 0f
+                    videoLayout.translationY = 0f
+                }
 
                 osdFeedback?.visibility = View.VISIBLE
                 osdFeedback?.text = "Zoom: ${(currentScale * 100).toInt()}%"
@@ -268,20 +315,25 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (!isAudioOnly && ev.pointerCount >= 2) {
+        if (!isLocked && !isAudioOnly && ev.pointerCount >= 2) {
             isZoomingState.value = true
             scaleGestureDetector.onTouchEvent(ev)
 
-            if (ev.actionMasked == MotionEvent.ACTION_MOVE && currentScale > 1.0f) {
-                val dx = ev.x - lastTouchX
-                val dy = ev.y - lastTouchY
-                panX += dx * 0.5f
-                panY += dy * 0.5f
+            if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                lastTouchX = (ev.getX(0) + ev.getX(1)) * 0.5f
+                lastTouchY = (ev.getY(0) + ev.getY(1)) * 0.5f
+            } else if (ev.actionMasked == MotionEvent.ACTION_MOVE && currentScale > 1.0f) {
+                val midX = (ev.getX(0) + ev.getX(1)) * 0.5f
+                val midY = (ev.getY(0) + ev.getY(1)) * 0.5f
+                val maxPanX = (videoLayout.width * (currentScale - 1f)) * 0.5f
+                val maxPanY = (videoLayout.height * (currentScale - 1f)) * 0.5f
+                panX = (panX + (midX - lastTouchX)).coerceIn(-maxPanX, maxPanX)
+                panY = (panY + (midY - lastTouchY)).coerceIn(-maxPanY, maxPanY)
                 videoLayout.translationX = panX
                 videoLayout.translationY = panY
+                lastTouchX = midX
+                lastTouchY = midY
             }
-            lastTouchX = ev.x
-            lastTouchY = ev.y
             return true
         } else {
             if (isZoomingState.value) {
@@ -632,8 +684,9 @@ class PlayerActivity : AppCompatActivity() {
         val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
         val fileName = "${rawTitle}_${ts}.png"
 
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             var saved = false
+            var errorText = "Failed to save screenshot"
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
@@ -644,26 +697,43 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     if (uri != null) {
-                        contentResolver.openOutputStream(uri)?.use { out ->
-                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        try {
+                            val out = contentResolver.openOutputStream(uri)
+                                ?: throw IllegalStateException("Cannot open screenshot output stream")
+                            out.use { stream ->
+                                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                                    throw IllegalStateException("Bitmap compression failed")
+                                }
+                            }
+                            values.clear()
+                            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                            contentResolver.update(uri, values, null, null)
+                            saved = true
+                        } catch (writeErr: Throwable) {
+                            runCatching { contentResolver.delete(uri, null, null) }
+                            throw writeErr
                         }
-                        values.clear()
-                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                        contentResolver.update(uri, values, null, null)
-                        saved = true
                     }
                 } else {
-                    val dir = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                        "XPlayer"
-                    )
-                    if (!dir.exists()) dir.mkdirs()
-                    val dest = File(dir, fileName)
-                    dest.outputStream().use { out ->
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(
+                            this@PlayerActivity,
+                            android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        errorText = "Storage permission required to save screenshot"
+                    } else {
+                        val dir = File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                            "XPlayer"
+                        )
+                        if (!dir.exists()) dir.mkdirs()
+                        val dest = File(dir, fileName)
+                        dest.outputStream().use { out ->
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                        MediaScannerConnection.scanFile(this@PlayerActivity, arrayOf(dest.absolutePath), null, null)
+                        saved = true
                     }
-                    MediaScannerConnection.scanFile(this@PlayerActivity, arrayOf(dest.absolutePath), null, null)
-                    saved = true
                 }
             } catch (_: Exception) {
                 saved = false
@@ -674,7 +744,7 @@ class PlayerActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 Toast.makeText(
                     this@PlayerActivity,
-                    if (saved) "Screenshot saved to Pictures/XPlayer" else "Failed to save screenshot",
+                    if (saved) "Screenshot saved to Pictures/XPlayer" else errorText,
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -1128,6 +1198,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun cycleAspectRatio() {
+        resetZoomAndPan()
         currentAspectIndex = (currentAspectIndex + 1) % aspectModes.size
         val mode = aspectModes[currentAspectIndex]
 
@@ -1179,7 +1250,22 @@ class PlayerActivity : AppCompatActivity() {
         isLocked = false
         isLockedState.value = false
         findViewById<ImageButton>(R.id.btnLockTopLeft)?.visibility = View.GONE
-        setupRealButtonLogic()
+        if (!isAudioOnly) {
+            isComposeUiVisible.value = true
+            findViewById<View>(R.id.top_bar)?.visibility = View.VISIBLE
+            findViewById<View>(R.id.layoutSideLeftButtons)?.visibility = View.VISIBLE
+            findViewById<View>(R.id.rv_bottom_buttons)?.visibility = View.VISIBLE
+            val sharedPrefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+            val timeout = when (sharedPrefs.getInt("ui_timeout_mode", 1)) {
+                0 -> 3000L
+                1 -> 5000L
+                else -> 0L
+            }
+            uiHideRunnable?.let { uiHideHandler.removeCallbacks(it) }
+            if (timeout > 0L) {
+                uiHideRunnable?.let { uiHideHandler.postDelayed(it, timeout) }
+            }
+        }
         Toast.makeText(this, "Screen Unlocked", Toast.LENGTH_SHORT).show()
     }
 
@@ -1217,27 +1303,40 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun saveCurrentProgress() {
+        if (isVaultTemp) return
         vlcPlayer?.let { player ->
             val time = player.time
             val length = player.length
-            val path = currentVideoPath ?: playlistFiles.getOrNull(currentFileIndex)?.absolutePath
+            val rawPath = currentVideoPath ?: playlistFiles.getOrNull(currentFileIndex)?.absolutePath
                 ?: intent.getStringExtra("video_uri")
-            if (time > 0L && !path.isNullOrBlank() && !path.startsWith("http")) {
-                PlaybackProgressStore.saveProgress(this, path, time, length)
+            if (time > 0L && !rawPath.isNullOrBlank() && !rawPath.startsWith("http")) {
+                val normalizedPath = if (rawPath.startsWith("file://")) {
+                    Uri.parse(rawPath).path ?: rawPath
+                } else rawPath
+                PlaybackProgressStore.saveProgress(this, normalizedPath, time, length)
             }
         }
     }
 
     private fun clearCurrentProgress() {
-        val path = currentVideoPath ?: playlistFiles.getOrNull(currentFileIndex)?.absolutePath
+        if (isVaultTemp) return
+        val rawPath = currentVideoPath ?: playlistFiles.getOrNull(currentFileIndex)?.absolutePath
             ?: intent.getStringExtra("video_uri")
-        if (!path.isNullOrBlank() && !path.startsWith("http")) {
-            PlaybackProgressStore.clearProgress(this, path)
+        if (!rawPath.isNullOrBlank() && !rawPath.startsWith("http")) {
+            val normalizedPath = if (rawPath.startsWith("file://")) {
+                Uri.parse(rawPath).path ?: rawPath
+            } else rawPath
+            PlaybackProgressStore.clearProgress(this, normalizedPath)
         }
     }
 
     private fun loadFolderFilesAsync(currentPath: String) {
-        CoroutineScope(Dispatchers.IO).launch {
+        if (isVaultTemp || currentPath.startsWith("http") || currentPath.startsWith("content://")) {
+            playlistFiles = emptyList()
+            currentFileIndex = 0
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
                 var file = File(currentPath)
                 if (!file.exists()) {
@@ -1263,28 +1362,36 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyLiveAudioSettings(forceReset: Boolean = false) {
+    private fun applyLiveAudioSettings(onlyChangedFromPrefs: Boolean = false) {
         val player = vlcPlayer ?: return
         val sharedPrefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
         val audioBoost = sharedPrefs.getBoolean("audio_boost", false)
-        if (audioBoost) {
-            if (player.volume != 200) player.volume = 200
-        } else if (forceReset && player.volume != 100) {
-            player.volume = 100
-        }
-
         val audioDelayMs = sharedPrefs.getLong("audio_delay_ms", 0L)
-        if (audioDelayMs != 0L) {
-            player.setAudioDelay(audioDelayMs * 1000L)
-        } else if (forceReset && player.audioDelay != 0L) {
-            player.setAudioDelay(0L)
-        }
-
         val speedIndex = sharedPrefs.getInt("default_speed_index", 2).coerceIn(0, 5)
         val speeds = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        val targetRate = speeds[speedIndex]
-        if (targetRate != 1.0f || forceReset) {
+
+        if (!onlyChangedFromPrefs || appliedAudioBoost != audioBoost) {
+            val targetVol = if (audioBoost) 200 else 100
+            if (isDucked) {
+                preDuckVolume = targetVol
+            } else if (player.volume != targetVol) {
+                player.volume = targetVol
+            }
+            appliedAudioBoost = audioBoost
+        }
+
+        if (!onlyChangedFromPrefs || appliedAudioDelayMs != audioDelayMs) {
+            val targetDelayUs = audioDelayMs * 1000L
+            if (player.audioDelay != targetDelayUs) {
+                player.setAudioDelay(targetDelayUs)
+            }
+            appliedAudioDelayMs = audioDelayMs
+        }
+
+        if (!onlyChangedFromPrefs || appliedSpeedIndex != speedIndex) {
+            val targetRate = speeds[speedIndex]
             if (player.rate != targetRate) player.rate = targetRate
+            appliedSpeedIndex = speedIndex
         }
     }
 
@@ -1295,12 +1402,15 @@ class PlayerActivity : AppCompatActivity() {
         val oldVlc = libVlc
         vlcPlayer = null
         libVlc = null
+        val tempToDelete = vaultTempFileToDelete
+        vaultTempFileToDelete = null
         vlcReleaseExecutor.execute {
             runCatching {
                 oldPlayer?.stop()
                 oldPlayer?.release()
                 oldVlc?.release()
             }
+            runCatching { tempToDelete?.delete() }
         }
         finishAndRemoveTask()
     }
@@ -1311,6 +1421,13 @@ class PlayerActivity : AppCompatActivity() {
         saveCurrentProgress()
         val newPath = intent.getStringExtra("video_uri")
         if (!newPath.isNullOrBlank()) {
+            val previousVaultTemp = vaultTempFileToDelete
+            isVaultTemp = intent.getBooleanExtra("is_vault_temp", false)
+            hasExplicitTitle = !intent.getStringExtra("video_title").isNullOrBlank()
+            vaultTempFileToDelete = if (isVaultTemp) File(newPath) else null
+            if (previousVaultTemp != null && previousVaultTemp.absolutePath != vaultTempFileToDelete?.absolutePath) {
+                vlcReleaseExecutor.execute { runCatching { previousVaultTemp.delete() } }
+            }
             val newAudioOnly = intent.getBooleanExtra("audio_only_start", false)
             if (newAudioOnly && !isAudioOnly) {
                 enableBackgroundAudioMode()
@@ -1332,23 +1449,26 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun playVideo(path: String, overrideStartTimeMs: Long? = null) {
+    private fun playVideo(path: String, overrideStartTimeMs: Long? = null, preserveTitle: String? = null) {
         try {
             if (MusicPlayerManager.isPlaying) {
                 MusicPlayerManager.stop(this)
             }
             saveCurrentProgress()
+            resetZoomAndPan()
             currentVideoPath = path
 
-            val title = if (path == intent.getStringExtra("video_uri")) {
-                intent.getStringExtra("video_title")?.takeIf { it.isNotBlank() } ?: getProperFileName(path)
-            } else {
-                getProperFileName(path)
-            }
+            val title = preserveTitle?.takeIf { it.isNotBlank() }
+                ?: if (path == intent.getStringExtra("video_uri")) {
+                    intent.getStringExtra("video_title")?.takeIf { it.isNotBlank() } ?: getProperFileName(path)
+                } else {
+                    hasExplicitTitle = false
+                    getProperFileName(path)
+                }
             currentTitleState.value = title
             findViewById<TextView>(R.id.tvVideoTitle)?.text = title
 
-            val media = if (path.startsWith("content://") || path.startsWith("http")) {
+            val media = if (path.startsWith("content://") || path.startsWith("http") || path.startsWith("file://")) {
                 Media(libVlc, Uri.parse(path))
             } else {
                 Media(libVlc, path)
@@ -1361,7 +1481,12 @@ class PlayerActivity : AppCompatActivity() {
             media.addOption(if (fastSeek) ":input-fast-seek" else ":no-input-fast-seek")
 
             val resumeMode = sharedPrefs.getInt("auto_resume_mode", 0)
-            val savedTime = overrideStartTimeMs ?: PlaybackProgressStore.getSavedPosition(this, path)
+            val normalizedPath = if (path.startsWith("file://")) Uri.parse(path).path ?: path else path
+            val savedTime = overrideStartTimeMs ?: if (isVaultTemp || path.startsWith("http")) {
+                0L
+            } else {
+                PlaybackProgressStore.getSavedPosition(this, normalizedPath)
+            }
 
             if (savedTime > 0L && (overrideStartTimeMs != null || resumeMode == 0)) {
                 media.addOption(":start-time=${savedTime / 1000}")
@@ -1417,7 +1542,7 @@ class PlayerActivity : AppCompatActivity() {
             when (event.type) {
                 MediaPlayer.Event.Playing -> {
                     runOnUiThread {
-                        applyLiveAudioSettings(forceReset = false)
+                        applyLiveAudioSettings(onlyChangedFromPrefs = true)
                         if (isAudioOnly) {
                             AudioPlaybackService.notifyStateChanged(this)
                         }
@@ -1431,18 +1556,26 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MediaPlayer.Event.MediaChanged -> {
-                    val title = getProperFileName(playlistFiles.getOrNull(currentFileIndex)?.absolutePath ?: currentVideoPath)
                     runOnUiThread {
-                        currentTitleState.value = title
-                        findViewById<TextView>(R.id.tvVideoTitle)?.text = title
+                        val isStream = currentVideoPath?.startsWith("http") == true ||
+                            currentVideoPath?.startsWith("content://") == true
+                        if (!isVaultTemp && !isStream && !hasExplicitTitle) {
+                            val title = getProperFileName(
+                                playlistFiles.getOrNull(currentFileIndex)?.absolutePath ?: currentVideoPath
+                            )
+                            currentTitleState.value = title
+                            findViewById<TextView>(R.id.tvVideoTitle)?.text = title
+                        }
                         if (isAudioOnly) AudioPlaybackService.notifyStateChanged(this)
                     }
                 }
                 MediaPlayer.Event.EndReached -> {
-                    clearCurrentProgress()
-                    if (currentFileIndex < playlistFiles.size - 1) {
-                        currentFileIndex++
-                        runOnUiThread { playVideo(playlistFiles[currentFileIndex].absolutePath) }
+                    runOnUiThread {
+                        clearCurrentProgress()
+                        if (currentFileIndex < playlistFiles.size - 1) {
+                            currentFileIndex++
+                            playVideo(playlistFiles[currentFileIndex].absolutePath)
+                        }
                     }
                 }
                 MediaPlayer.Event.EncounteredError -> {
@@ -1474,6 +1607,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun rebuildLibVlcAtCurrentPosition() {
         val path = currentVideoPath ?: return
         val resumeMs = vlcPlayer?.time ?: 0L
+        val preservedTitle = currentTitleState.value
         safeDetachViews()
         val oldPlayer = vlcPlayer
         val oldVlc = libVlc
@@ -1491,7 +1625,7 @@ class PlayerActivity : AppCompatActivity() {
         attachPlayerEventListener()
         if (!isAudioOnly) safeAttachViews()
         setupRealButtonLogic()
-        playVideo(path, overrideStartTimeMs = resumeMs)
+        playVideo(path, overrideStartTimeMs = resumeMs, preserveTitle = preservedTitle)
     }
 
     private fun safeAttachViews() {
@@ -1532,7 +1666,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!isAudioOnly) {
             safeAttachViews()
         }
-        applyLiveAudioSettings(forceReset = true)
+        applyLiveAudioSettings(onlyChangedFromPrefs = true)
     }
 
     override fun onPause() {
@@ -1570,12 +1704,15 @@ class PlayerActivity : AppCompatActivity() {
         val oldVlc = libVlc
         vlcPlayer = null
         libVlc = null
+        val tempToDelete = vaultTempFileToDelete
+        vaultTempFileToDelete = null
         vlcReleaseExecutor.execute {
             runCatching {
                 oldPlayer?.stop()
                 oldPlayer?.release()
                 oldVlc?.release()
             }
+            runCatching { tempToDelete?.delete() }
         }
     }
 

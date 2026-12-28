@@ -25,7 +25,6 @@ object PlaybackProgressStore {
 
     fun saveProgress(context: Context, path: String?, positionMs: Long, totalDurationMs: Long) {
         if (path.isNullOrBlank() || positionMs <= 0L) return
-        val editor = prefs(context).edit()
 
         val isFinished = totalDurationMs > MIN_WATCHED_MS + COMPLETION_MARGIN_MS &&
             positionMs >= totalDurationMs - COMPLETION_MARGIN_MS
@@ -38,6 +37,7 @@ object PlaybackProgressStore {
         if (positionMs >= MIN_WATCHED_MS) {
             val now = System.currentTimeMillis()
             val folderPath = runCatching { File(path).parentFile?.absolutePath }.getOrNull().orEmpty()
+            val editor = prefs(context).edit()
             editor.putLong(path, positionMs)
             if (totalDurationMs > 0L) {
                 editor.putLong("${path}_total", totalDurationMs)
@@ -62,6 +62,7 @@ object PlaybackProgressStore {
         if (sp.getString(KEY_LAST_PATH, null) == path) {
             editor.remove(KEY_LAST_PATH)
             editor.remove(KEY_LAST_FOLDER_PATH)
+            editor.remove(KEY_LAST_TIME_AT)
         }
         editor.apply()
     }

@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import coil.compose.AsyncImage
 import com.Shyam.xplayer.bridge.DownloaderBridge
 import com.Shyam.xplayer.music.MusicPlayerManager
@@ -66,11 +67,11 @@ import com.Shyam.xplayer.util.PlaybackProgressStore
 import com.Shyam.xplayer.util.ThemeManager
 import com.Shyam.xplayer.util.UnfinishedVideoInfo
 import com.Shyam.xplayer.util.XPlayerPalette
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 
 data class VideoFolder(
@@ -284,6 +285,13 @@ class MainActivity : ComponentActivity() {
             loadAllTabs()
             checkAllFilesAccess()
         } else {
+            if (hasVideoPermission()) {
+                loadFolders()
+                if (BuildConfig.HAS_DOWNLOADER) loadDownloads()
+            }
+            if (hasAudioPermission()) {
+                loadMusic()
+            }
             requestPermissions()
         }
     }
@@ -329,11 +337,14 @@ class MainActivity : ComponentActivity() {
             paletteState = updatedPalette
             ThemeManager.applySystemBars(this)
         }
-        if (checkPermissions()) {
+        if (hasVideoPermission()) {
             loadFolders()
             if (BuildConfig.HAS_DOWNLOADER) {
                 loadDownloads()
             }
+        }
+        if (hasAudioPermission() && musicState.isEmpty()) {
+            loadMusic()
         }
     }
 
@@ -347,7 +358,7 @@ class MainActivity : ComponentActivity() {
 
     private fun loadFolders() {
         isLoadingFolders = foldersState.isEmpty()
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val excludedFolders = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
                 .getStringSet("excluded_folders", emptySet()) ?: emptySet()
             val lastUnfinishedPath = PlaybackProgressStore.getLastUnfinishedPath(this@MainActivity)
@@ -441,7 +452,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestDeleteFolder(folder: VideoFolder) {
         isLoadingFolders = true
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val targets = MediaDeleteHelper.resolveVideoIdsInFolder(this@MainActivity, folder.id)
             val outcome = MediaDeleteHelper.deleteTargets(this@MainActivity, targets)
 
@@ -451,7 +462,7 @@ class MainActivity : ComponentActivity() {
                     outcome.pendingIntentSender != null -> {
                         pendingDeleteAction = {
                             loadFolders()
-                            loadDownloads()
+                            if (BuildConfig.HAS_DOWNLOADER) loadDownloads()
                         }
                         MediaDeleteHelper.launchDeletePrompt(deleteConfirmLauncher, outcome.pendingIntentSender)
                     }
@@ -474,11 +485,16 @@ class MainActivity : ComponentActivity() {
 
     private fun loadDownloads() {
         isLoadingDownloads = downloadsState.isEmpty()
-        CoroutineScope(Dispatchers.IO).launch {
-            val customPath = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
-                .getString("custom_download_path", null)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val prefs = getSharedPreferences("XPlayerSettings", Context.MODE_PRIVATE)
+            val customPath = prefs.getString("custom_download_path", null)
+            val customPaths = prefs.getStringSet("custom_download_paths", emptySet()) ?: emptySet()
             val candidateDirs = buildList {
                 if (!customPath.isNullOrBlank()) add(File(customPath))
+                for (p in customPaths) {
+                    if (p.isNotBlank()) add(File(p))
+                }
+                add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
                 add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "XPlayer"))
                 add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "XPlayer"))
                 add(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "XPlayer"))
@@ -517,7 +533,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestDeleteDownload(item: DownloadedMediaItem) {
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val outcome = MediaDeleteHelper.deleteTargets(
                 this@MainActivity,
                 listOf(DeleteTarget(filePath = item.file.absolutePath, isAudio = item.isAudio))
@@ -542,7 +558,7 @@ class MainActivity : ComponentActivity() {
 
     private fun loadMusic() {
         isLoadingMusic = musicState.isEmpty()
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val projection = arrayOf(
                 MediaStore.Audio.Media._ID,
                 MediaStore.Audio.Media.TITLE,
@@ -588,32 +604,58 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun checkPermissions(): Boolean {
+    private fun hasVideoPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
         } else {
             ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
     }
 
+    private fun hasAudioPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun checkPermissions(): Boolean = hasVideoPermission() && hasAudioPermission()
+
     private fun requestPermissions() {
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.READ_MEDIA_VIDEO)
-            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            if (!hasVideoPermission()) perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+            if (!hasAudioPermission()) perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
         } else {
-            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (!hasVideoPermission()) perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
-        ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
+        if (perms.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            loadAllTabs()
+        if (requestCode != 100) return
+        val resultsByPerm = permissions.zip(grantResults.toTypedArray()).toMap()
+        val videoGranted = hasVideoPermission() ||
+            resultsByPerm[Manifest.permission.READ_MEDIA_VIDEO] == PackageManager.PERMISSION_GRANTED ||
+            resultsByPerm[Manifest.permission.READ_EXTERNAL_STORAGE] == PackageManager.PERMISSION_GRANTED
+        val audioGranted = hasAudioPermission() ||
+            resultsByPerm[Manifest.permission.READ_MEDIA_AUDIO] == PackageManager.PERMISSION_GRANTED ||
+            resultsByPerm[Manifest.permission.READ_EXTERNAL_STORAGE] == PackageManager.PERMISSION_GRANTED
+
+        if (videoGranted) {
+            loadFolders()
+            if (BuildConfig.HAS_DOWNLOADER) loadDownloads()
             checkAllFilesAccess()
+        }
+        if (audioGranted) {
+            loadMusic()
         }
     }
 }
@@ -1561,7 +1603,7 @@ private fun DownloadsTabContent(
                             modifier = Modifier.padding(top = 2.dp)
                         ) {
                             Text(
-                                text = String.format("%.1f MB", mb),
+                                text = String.format(Locale.US, "%.1f MB", mb),
                                 color = palette.textSecondary,
                                 fontSize = 11.sp
                             )

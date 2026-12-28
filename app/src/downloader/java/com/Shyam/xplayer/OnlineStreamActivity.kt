@@ -170,6 +170,7 @@ fun OnlineStreamScreen(
     var engineVersionText by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
+        MediaDownloadService.ensureHistoryLoaded(context)
         withContext(Dispatchers.IO) {
             val ver = ExtractionEngine.getInstalledVersion(context)
             withContext(Dispatchers.Main) {
@@ -180,16 +181,23 @@ fun OnlineStreamScreen(
 
     var selectedCategory by remember { mutableStateOf("ALL") }
     var pendingDownload by remember { mutableStateOf<PendingDownloadRequest?>(null) }
-    var queuedAfterNotifPerm by remember { mutableStateOf<DownloadJobRequest?>(null) }
+    val queuedAfterNotifPerm = remember { mutableStateListOf<DownloadJobRequest>() }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        val pendingJob = queuedAfterNotifPerm
-        queuedAfterNotifPerm = null
-        if (pendingJob != null) {
+        val pendingJobs = queuedAfterNotifPerm.toList()
+        queuedAfterNotifPerm.clear()
+        pendingJobs.forEach { pendingJob ->
             MediaDownloadService.enqueue(context, pendingJob)
-            Toast.makeText(context, "Background download started: ${pendingJob.title}", Toast.LENGTH_SHORT).show()
+        }
+        if (pendingJobs.isNotEmpty()) {
+            val msg = if (pendingJobs.size == 1) {
+                "Background download started: ${pendingJobs.first().title}"
+            } else {
+                "${pendingJobs.size} background downloads started"
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -199,7 +207,7 @@ fun OnlineStreamScreen(
         customTreeUri: Uri? = null
     ) {
         val job = DownloadJobRequest(
-            id = "job_${System.currentTimeMillis()}",
+            id = MediaDownloadService.nextJobId(),
             sourceUrl = reqInfo.sourceUrl,
             directStreamUrl = reqInfo.directStreamUrl,
             title = reqInfo.title,
@@ -224,7 +232,7 @@ fun OnlineStreamScreen(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            queuedAfterNotifPerm = job
+            queuedAfterNotifPerm.add(job)
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
         }
@@ -303,7 +311,8 @@ fun OnlineStreamScreen(
             withContext(Dispatchers.Main) {
                 isUpdatingEngine = false
                 engineVersionText = ver
-                otaButtonLabel = if (result.contains("error", true)) "Retry OTA" else "Up to date"
+                val isSuccess = result.contains("successfully", true) || result.contains("up to date", true)
+                otaButtonLabel = if (isSuccess) "Up to date" else "Retry OTA"
                 Toast.makeText(context, result, Toast.LENGTH_LONG).show()
             }
         }
@@ -550,7 +559,7 @@ fun OnlineStreamScreen(
                         ) {
                             if (urlInput.isEmpty()) {
                                 Text(
-                                    text = "Paste link (YouTube, Instagram, TikTok, X...)",
+                                    text = "Paste link (YouTube, Pinterest, Instagram, TikTok...)",
                                     color = palette.textSecondary,
                                     fontSize = 13.sp,
                                     maxLines = 1,
@@ -634,6 +643,7 @@ fun OnlineStreamScreen(
             item {
                 val platforms = listOf(
                     "YouTube" to Color(0xFFEF4444),
+                    "Pinterest" to Color(0xFFE60023),
                     "Instagram" to Color(0xFFEC4899),
                     "Facebook" to Color(0xFF3B82F6),
                     "TikTok" to Color(0xFFA855F7),
@@ -1173,6 +1183,8 @@ fun OnlineStreamScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
+                                                val startParsed = parseTimestampInput(startTimeField)
+                                                val startInvalid = startParsed == null || startParsed !in 0L until trimEndSec
                                                 OutlinedTextField(
                                                     value = startTimeField,
                                                     onValueChange = { txt ->
@@ -1183,11 +1195,14 @@ fun OnlineStreamScreen(
                                                             }
                                                         }
                                                     },
-                                                    label = { Text("Start (MM:SS)", fontSize = 10.sp) },
+                                                    isError = startInvalid,
+                                                    label = { Text(if (startInvalid) "Invalid start" else "Start (MM:SS)", fontSize = 10.sp) },
                                                     singleLine = true,
                                                     modifier = Modifier.weight(1f),
                                                     textStyle = TextStyle(fontSize = 13.sp, color = palette.textPrimary)
                                                 )
+                                                val endParsed = parseTimestampInput(endTimeField)
+                                                val endInvalid = endParsed == null || endParsed !in (trimStartSec + 1L)..totalDurationSec
                                                 OutlinedTextField(
                                                     value = endTimeField,
                                                     onValueChange = { txt ->
@@ -1198,7 +1213,8 @@ fun OnlineStreamScreen(
                                                             }
                                                         }
                                                     },
-                                                    label = { Text("End (MM:SS)", fontSize = 10.sp) },
+                                                    isError = endInvalid,
+                                                    label = { Text(if (endInvalid) "Invalid end" else "End (MM:SS)", fontSize = 10.sp) },
                                                     singleLine = true,
                                                     modifier = Modifier.weight(1f),
                                                     textStyle = TextStyle(fontSize = 13.sp, color = palette.textPrimary)
@@ -1377,7 +1393,18 @@ fun OnlineStreamScreen(
                                                 sizeBytes = displayedBytes,
                                                 isExactSize = vq.isExactSize && !trimEnabled && selectedAudioTracks.size <= 1,
                                                 isAudio = false,
-                                                onPlay = { onPlayStream(vq.streamUrl, item.title) },
+                                                onPlay = {
+                                                    if (!vq.hasAudio && item.streamUrl.isNotBlank() && item.streamUrl != vq.streamUrl) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Playing preview with audio (download merges full ${vq.qualityLabel})",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                        onPlayStream(item.streamUrl, item.title)
+                                                    } else {
+                                                        onPlayStream(vq.streamUrl, item.title)
+                                                    }
+                                                },
                                                 onDownload = {
                                                     pendingDownload = PendingDownloadRequest(
                                                         sourceUrl = item.sourceUrl,
@@ -1525,8 +1552,8 @@ fun StreamOptionRow(
 ) {
     val sizeText = when {
         sizeBytes <= 0L -> "Stream Size Unknown"
-        isExactSize -> String.format("%.1f MB (Exact)", sizeBytes / (1024.0 * 1024.0))
-        else -> String.format("~%.1f MB", sizeBytes / (1024.0 * 1024.0))
+        isExactSize -> String.format(Locale.US, "%.1f MB (Exact)", sizeBytes / (1024.0 * 1024.0))
+        else -> String.format(Locale.US, "~%.1f MB", sizeBytes / (1024.0 * 1024.0))
     }
 
     Box(
