@@ -165,7 +165,7 @@ object MusicPlayerManager {
                     }
                     runCatching { mp.start() }
                     applyBoostToSession(mp)
-                    isPlaying = true
+                    this@MusicPlayerManager.isPlaying = true
                     _isPlayingFlow.value = true
                     onPlaybackStateChanged?.invoke(true)
                     AudioPlaybackService.startMusicService(appCtx)
@@ -176,7 +176,7 @@ object MusicPlayerManager {
                         releaseEnhancer()
                         runCatching { mp.release() }
                         if (mediaPlayer === mp) mediaPlayer = null
-                        isPlaying = false
+                        this@MusicPlayerManager.isPlaying = false
                         _isPlayingFlow.value = false
                         onPlaybackStateChanged?.invoke(false)
                         AudioPlaybackService.notifyStateChanged(appCtx)
@@ -192,7 +192,7 @@ object MusicPlayerManager {
                             if (shuffleEnabled || currentIndex < playlist.size - 1) {
                                 playNext(appCtx)
                             } else {
-                                isPlaying = false
+                                this@MusicPlayerManager.isPlaying = false
                                 _isPlayingFlow.value = false
                                 onPlaybackStateChanged?.invoke(false)
                                 AudioPlaybackService.notifyStateChanged(appCtx)
