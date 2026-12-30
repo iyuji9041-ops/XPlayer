@@ -21,3 +21,9 @@ spot_backup/
 novaget_repo/
 attachments/
 
+# Release signing secrets (never commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
