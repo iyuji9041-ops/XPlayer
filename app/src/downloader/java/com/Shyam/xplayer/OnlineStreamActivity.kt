@@ -105,7 +105,9 @@ private data class PendingDownloadRequest(
     val trimStartSec: Long,
     val trimEndSec: Long,
     val totalDurationSec: Long,
-    val forceKeyframesAtCuts: Boolean
+    val forceKeyframesAtCuts: Boolean,
+    val vcodec: String = "",
+    val extractorArgs: String = ""
 )
 
 private fun formatDurationLabel(totalSec: Long): String {
@@ -226,7 +228,9 @@ fun OnlineStreamScreen(
             totalDurationSec = reqInfo.totalDurationSec,
             forceKeyframesAtCuts = reqInfo.forceKeyframesAtCuts,
             folderChoice = folderChoice,
-            customTreeUriString = customTreeUri?.toString()
+            customTreeUriString = customTreeUri?.toString(),
+            vcodec = reqInfo.vcodec,
+            extractorArgs = reqInfo.extractorArgs
         )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -1381,10 +1385,11 @@ fun OnlineStreamScreen(
                                                 (rawAdjustedBytes * trimRatio).toLong().coerceAtLeast(100_000L)
                                             } else rawAdjustedBytes
 
-                                            val containerBadge = if (selectedAudioTracks.size > 1 && selectedAudioTracks.any {
-                                                    it.format.equals("OPUS", true) || it.acodec.contains("opus", true)
-                                                }
-                                            ) "MKV" else vq.format
+                                            val usesOpusAudio = selectedAudioTracks.any {
+                                                it.format.equals("OPUS", true) || it.format.equals("WEBM", true) || it.acodec.contains("opus", true)
+                                            }
+                                            val usesNonMp4Video = vq.vcodec.startsWith("vp", true) || vq.vcodec.startsWith("av01", true)
+                                            val containerBadge = if (!vq.hasAudio && (usesOpusAudio || usesNonMp4Video)) "MKV" else vq.format
 
                                             StreamOptionRow(
                                                 palette = palette,
@@ -1423,7 +1428,9 @@ fun OnlineStreamScreen(
                                                         trimStartSec = trimStartSec,
                                                         trimEndSec = trimEndSec,
                                                         totalDurationSec = totalDurationSec,
-                                                        forceKeyframesAtCuts = forceKeyframesAtCuts
+                                                        forceKeyframesAtCuts = forceKeyframesAtCuts,
+                                                        vcodec = vq.vcodec,
+                                                        extractorArgs = item.extractorArgs
                                                     )
                                                 }
                                             )
@@ -1465,7 +1472,8 @@ fun OnlineStreamScreen(
                                                         trimStartSec = trimStartSec,
                                                         trimEndSec = trimEndSec,
                                                         totalDurationSec = totalDurationSec,
-                                                        forceKeyframesAtCuts = forceKeyframesAtCuts
+                                                        forceKeyframesAtCuts = forceKeyframesAtCuts,
+                                                        extractorArgs = item.extractorArgs
                                                     )
                                                 }
                                             )

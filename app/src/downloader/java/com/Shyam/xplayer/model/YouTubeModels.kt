@@ -67,5 +67,6 @@ data class YouTubeVideoItem(
     val subtitles: List<YouTubeSubtitle> = emptyList(),
     val chapters: List<YouTubeChapter> = emptyList(),
     val hasMultiAudio: Boolean = false,
-    val sourceUrl: String = ""
+    val sourceUrl: String = "",
+    val extractorArgs: String = ""
 )

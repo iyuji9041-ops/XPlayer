@@ -83,7 +83,9 @@ data class DownloadJobRequest(
     val totalDurationSec: Long = 0L,
     val forceKeyframesAtCuts: Boolean = false,
     val folderChoice: SaveFolderChoice = SaveFolderChoice.MEDIA_XPLAYER,
-    val customTreeUriString: String? = null
+    val customTreeUriString: String? = null,
+    val vcodec: String = "",
+    val extractorArgs: String = ""
 )
 
 data class RecentDownload(
@@ -129,6 +131,8 @@ class MediaDownloadService : Service() {
         private var currentProcessId: String? = null
         @Volatile
         private var currentHttpCall: Call? = null
+        @Volatile
+        private var currentFfmpegProcess: Process? = null
         @Volatile
         private var activeJobCancel: AtomicBoolean? = null
         @Volatile
@@ -227,6 +231,9 @@ class MediaDownloadService : Service() {
             currentHttpCall?.let { call ->
                 runCatching { call.cancel() }
             }
+            currentFfmpegProcess?.let { proc ->
+                runCatching { proc.destroy() }
+            }
             val intent = Intent(context.applicationContext, MediaDownloadService::class.java).apply {
                 action = ACTION_CANCEL_ACTIVE
             }
@@ -294,6 +301,9 @@ class MediaDownloadService : Service() {
                 }
                 currentHttpCall?.let { call ->
                     runCatching { call.cancel() }
+                }
+                currentFfmpegProcess?.let { proc ->
+                    runCatching { proc.destroy() }
                 }
                 updateHistoryStatus(_uiState.value.activeJob?.id, "Cancelling...", isSuccess = false)
                 return START_NOT_STICKY
@@ -548,9 +558,10 @@ class MediaDownloadService : Service() {
         val fid = track.formatId.trim()
         val lang = track.languageCode.trim().replace(Regex("[^a-zA-Z0-9_-]"), "")
         return when {
+            // yt-dlp evaluates format_id~= with Python re; end-of-string must be '$' (not Java '\z').
             preferLangFilter && fid.contains("-") && lang.isNotBlank() -> {
                 val base = Regex.escape(fid.substringBefore("-"))
-                "ba[format_id~='^($base)(-|\\z)'][language^=$lang]"
+                "ba[format_id~='^($base)(-|$)'][language^=$lang]"
             }
             fid.isNotBlank() -> fid
             lang.isNotBlank() -> "ba[language^=$lang]"
@@ -581,7 +592,9 @@ class MediaDownloadService : Service() {
         val usesOpusOrWebm = req.selectedAudioTracks.any {
             it.format.equals("OPUS", true) || it.format.equals("WEBM", true) || it.acodec.contains("opus", true)
         }
-        val preferredVideoContainer = if (!req.isAudio && usesOpusOrWebm) "mkv" else "mp4"
+        val usesNonMp4Video = req.vcodec.startsWith("vp", true) || req.vcodec.startsWith("av01", true)
+        val baseUsesMkv = !req.isAudio && (usesOpusOrWebm || usesNonMp4Video)
+        val preferredVideoContainer = if (baseUsesMkv) "mkv" else "mp4"
         val defaultExt = if (req.isAudio) {
             if (req.audioFormat.contains("mp3", true)) "mp3" else "m4a"
         } else {
@@ -590,18 +603,29 @@ class MediaDownloadService : Service() {
 
         val tempRoot = File(cacheDir, "xplayer_downloads").apply { if (!exists()) mkdirs() }
         val jobDir = File(tempRoot, "${req.id}_${uniqueIdCounter.getAndIncrement()}").apply { mkdirs() }
+        val audioRescueDir = File(tempRoot, "${req.id}_audio_${uniqueIdCounter.getAndIncrement()}").apply { mkdirs() }
+        val stashDir = File(tempRoot, "${req.id}_stash_${uniqueIdCounter.getAndIncrement()}").apply { mkdirs() }
         var lastErrorMsg = ""
 
         try {
             ExtractionEngine.ensureInitialized(applicationContext)
-            val ffmpegExec = ExtractionEngine.resolveFfmpegExecutable(applicationContext)
 
             val targetUrl = req.sourceUrl.ifBlank { req.directStreamUrl }
             val isPinterest = ExtractionEngine.isPinterestUrl(targetUrl) || ExtractionEngine.isPinterestUrl(req.directStreamUrl)
+            val isYouTube = targetUrl.contains("youtube.", ignoreCase = true) || targetUrl.contains("youtu.be/", ignoreCase = true)
             var downloadedMediaFile: File? = null
             var downloadedSubFile: File? = null
+            var stashedVideoOnly: File? = null
+            var savedWithoutAudio = false
+            var audioRescueAttempted = false
 
-            fun createRequest(withThumbnail: Boolean, includeSubtitles: Boolean = true): YoutubeDLRequest {
+            fun createRequest(
+                withThumbnail: Boolean,
+                includeSubtitles: Boolean = true,
+                useRigidFormat: Boolean = true,
+                forceMkv: Boolean = baseUsesMkv,
+                overrideExtractorArgs: String = req.extractorArgs
+            ): YoutubeDLRequest {
                 return YoutubeDLRequest(targetUrl).apply {
                     addOption("-o", "${jobDir.absolutePath}/media.%(ext)s")
                     addOption("--no-mtime")
@@ -614,10 +638,11 @@ class MediaDownloadService : Service() {
                     if (isPinterest) {
                         addOption("--referer", "https://www.pinterest.com/")
                     }
-
-                    if (ffmpegExec != null) {
-                        addOption("--ffmpeg-location", ffmpegExec.absolutePath)
+                    if (overrideExtractorArgs.isNotBlank()) {
+                        addOption("--extractor-args", overrideExtractorArgs)
                     }
+                    // Note: YoutubeDL.getInstance().execute() automatically injects
+                    // --ffmpeg-location <nativeLibraryDir>/libffmpeg.so and matching LD_LIBRARY_PATH.
 
                     if (isTrimmed) {
                         addOption("--download-sections", "*${formatHms(req.trimStartSec)}-${formatHms(req.trimEndSec)}")
@@ -639,14 +664,14 @@ class MediaDownloadService : Service() {
                         addOption("--audio-quality", "0")
                         val pickedTrack = req.selectedAudioTracks.firstOrNull()
                         val audioExpr = when {
-                            req.formatId.isNotBlank() && !req.formatId.equals("mp3", true) && !req.formatId.equals("m4a", true) ->
-                                "${req.formatId}/bestaudio/best"
+                            useRigidFormat && req.formatId.isNotBlank() && !req.formatId.equals("mp3", true) && !req.formatId.equals("m4a", true) ->
+                                "${req.formatId}/bestaudio[ext=m4a]/bestaudio/best"
                             pickedTrack != null -> {
                                 val sel1 = buildAudioTrackSelector(pickedTrack, preferLangFilter = true)
                                 val sel2 = buildAudioTrackSelector(pickedTrack, preferLangFilter = false)
-                                "$sel1/$sel2/bestaudio/best"
+                                "$sel1/$sel2/bestaudio[ext=m4a]/bestaudio/best"
                             }
-                            else -> "bestaudio/best"
+                            else -> "bestaudio[ext=m4a]/bestaudio/best"
                         }
                         addOption("-f", audioExpr)
                     } else {
@@ -655,40 +680,49 @@ class MediaDownloadService : Service() {
                             addOption("--audio-multistreams")
                         }
 
-                        val vAtom = when {
-                            tracks.isNotEmpty() && !req.hasAudioInVideoFormat && req.formatId.isNotBlank() -> req.formatId
-                            tracks.isNotEmpty() && req.targetHeight > 0 -> "bestvideo[height<=${req.targetHeight}]"
-                            tracks.isNotEmpty() -> "bestvideo"
-                            req.formatId.isNotBlank() -> req.formatId
-                            req.targetHeight > 0 -> "bestvideo[height<=${req.targetHeight}][ext=mp4]"
-                            else -> "bestvideo[ext=mp4]"
-                        }
-
                         val heightClause = if (req.targetHeight > 0) "[height<=${req.targetHeight}]" else ""
-                        val formatExpr = when {
-                            tracks.isNotEmpty() && !req.hasAudioInVideoFormat -> {
-                                val filterAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = true) }
-                                val idAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = false) }
-                                val fallback = "bestvideo$heightClause+ba/best$heightClause/best"
-                                "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/$vAtom+ba/$fallback"
+                        val container = if (forceMkv) "mkv" else "mp4"
+                        val formatExpr = if (!useRigidFormat) {
+                            // Flexible retry: strongly prefer H.264+M4A (MP4) or any video+audio pair (MKV), never video-only.
+                            if (forceMkv) {
+                                "bestvideo$heightClause+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
+                            } else {
+                                "bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
                             }
-                            tracks.size > 1 && req.hasAudioInVideoFormat -> {
-                                val filterAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = true) }
-                                val idAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = false) }
-                                "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/bestvideo$heightClause+ba/best$heightClause/best"
+                        } else {
+                            val vAtom = when {
+                                tracks.isNotEmpty() && !req.hasAudioInVideoFormat && req.formatId.isNotBlank() -> req.formatId
+                                tracks.isNotEmpty() && req.targetHeight > 0 -> "bestvideo$heightClause"
+                                tracks.isNotEmpty() -> "bestvideo"
+                                req.formatId.isNotBlank() -> req.formatId
+                                req.targetHeight > 0 -> "bestvideo$heightClause[ext=mp4]"
+                                else -> "bestvideo[ext=mp4]"
                             }
-                            req.formatId.isNotBlank() && req.hasAudioInVideoFormat ->
-                                "${req.formatId}/best$heightClause/best"
-                            req.formatId.isNotBlank() && !req.hasAudioInVideoFormat ->
-                                "${req.formatId}+bestaudio[ext=m4a]/${req.formatId}+bestaudio/bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
-                            req.targetHeight > 0 ->
-                                "bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
-                            else ->
-                                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                            when {
+                                tracks.isNotEmpty() && !req.hasAudioInVideoFormat -> {
+                                    val filterAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = true) }
+                                    val idAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = false) }
+                                    val fallback = "bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
+                                    "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/$vAtom+bestaudio[ext=m4a]/$vAtom+bestaudio/$fallback"
+                                }
+                                tracks.size > 1 && req.hasAudioInVideoFormat -> {
+                                    val filterAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = true) }
+                                    val idAudioChain = tracks.joinToString("+") { buildAudioTrackSelector(it, preferLangFilter = false) }
+                                    "$vAtom+$filterAudioChain/$vAtom+$idAudioChain/bestvideo$heightClause+bestaudio/best$heightClause/best"
+                                }
+                                req.formatId.isNotBlank() && req.hasAudioInVideoFormat ->
+                                    "${req.formatId}/bestvideo$heightClause+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
+                                req.formatId.isNotBlank() && !req.hasAudioInVideoFormat ->
+                                    "${req.formatId}+bestaudio[ext=m4a]/${req.formatId}+bestaudio/bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
+                                req.targetHeight > 0 ->
+                                    "bestvideo$heightClause[ext=mp4]+bestaudio[ext=m4a]/bestvideo$heightClause+bestaudio/best$heightClause/best"
+                                else ->
+                                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                            }
                         }
 
                         addOption("-f", formatExpr)
-                        addOption("--merge-output-format", preferredVideoContainer)
+                        addOption("--merge-output-format", container)
 
                         if (includeSubtitles && req.selectedSubtitles.isNotEmpty()) {
                             val subLangs = req.selectedSubtitles.joinToString(",") { it.languageCode }
@@ -702,12 +736,24 @@ class MediaDownloadService : Service() {
                 }
             }
 
-            fun runYtDlpAttempt(withThumbnail: Boolean, includeSubtitles: Boolean = true) {
+            fun runYtDlpAttempt(
+                withThumbnail: Boolean,
+                includeSubtitles: Boolean = true,
+                useRigidFormat: Boolean = true,
+                forceMkv: Boolean = baseUsesMkv,
+                overrideExtractorArgs: String = req.extractorArgs
+            ) {
                 if (jobCancel.get()) return
                 val processId = "dl_${System.currentTimeMillis()}_${uniqueIdCounter.getAndIncrement()}"
                 currentProcessId = processId
                 try {
-                    val request = createRequest(withThumbnail, includeSubtitles)
+                    val request = createRequest(
+                        withThumbnail = withThumbnail,
+                        includeSubtitles = includeSubtitles,
+                        useRigidFormat = useRigidFormat,
+                        forceMkv = forceMkv,
+                        overrideExtractorArgs = overrideExtractorArgs
+                    )
                     YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
                         if (jobCancel.get()) return@execute
                         if (!line.isNullOrBlank() && line.contains("ERROR:", ignoreCase = true)) {
@@ -753,48 +799,190 @@ class MediaDownloadService : Service() {
                 }
             }
 
-            fun resolveJobOutputFiles(): File? {
-                val mediaExts = setOf("mp4", "mkv", "webm", "m4a", "mp3", "opus")
-                val produced = jobDir.listFiles()?.toList().orEmpty()
-                    .filter { it.isFile && it.length() > 0L && it.extension.lowercase() in mediaExts }
+            fun downloadBestAudioOnly(overrideExtractorArgs: String = ""): File? {
+                if (jobCancel.get()) return null
+                clearDirectoryContents(audioRescueDir)
+                val processId = "dl_aud_${System.currentTimeMillis()}_${uniqueIdCounter.getAndIncrement()}"
+                currentProcessId = processId
+                return try {
+                    _uiState.update { it.copy(progressText = "Fetching audio track...") }
+                    postThrottledProgressNotification(req, 0, "Fetching audio track...", true)
 
-                val fragmentRegex = Regex(".*\\.f\\d+.*", RegexOption.IGNORE_CASE)
-                val mergedProper = produced.firstOrNull { !fragmentRegex.matches(it.nameWithoutExtension) }
-                if (mergedProper != null) {
-                    if (req.isAudio) return mergedProper
-                    val trackInfo = inspectMediaTracks(mergedProper)
-                    // Accept if audio verified, OR if this is the sole merged output file
-                    // (Android MediaExtractor can fail on valid FFmpeg-muxed MKV/VP9/Opus files)
-                    val onlyMergedFile = produced.size == 1
-                    if (trackInfo.hasAudio || (onlyMergedFile && !trackInfo.hasVideo) || (onlyMergedFile && req.hasAudioInVideoFormat)) {
-                        return mergedProper
+                    val pickedTrack = req.selectedAudioTracks.firstOrNull()
+                    val audioFormatExpr = when {
+                        pickedTrack != null -> {
+                            val sel1 = buildAudioTrackSelector(pickedTrack, preferLangFilter = true)
+                            val sel2 = buildAudioTrackSelector(pickedTrack, preferLangFilter = false)
+                            "$sel1/$sel2/bestaudio[ext=m4a]/bestaudio/ba"
+                        }
+                        else -> "bestaudio[ext=m4a]/bestaudio/ba"
                     }
-                }
 
-                if (!req.isAudio) {
-                    // Check if yt-dlp left separate video & audio files (e.g., media.f136.mp4 + media.f140.m4a)
-                    val inspected = produced.map { it to inspectMediaTracks(it) }
-                    val videoPart = inspected.firstOrNull { (_, info) -> info.hasVideo && !info.hasAudio }?.first
-                        ?: produced.firstOrNull { it.extension.lowercase() in setOf("mp4", "mkv", "webm") && fragmentRegex.matches(it.nameWithoutExtension) }
-                    val audioParts = inspected.filter { (_, info) -> info.hasAudio && !info.hasVideo }.map { it.first }
-                        .ifEmpty { produced.filter { it.extension.lowercase() in setOf("m4a", "opus", "mp3", "aac") } }
+                    val audioReq = YoutubeDLRequest(targetUrl).apply {
+                        addOption("-o", "${audioRescueDir.absolutePath}/audio.%(ext)s")
+                        addOption("--no-mtime")
+                        addOption("--no-playlist")
+                        addOption("--socket-timeout", "30")
+                        addOption("--retries", "5")
+                        addOption("--fragment-retries", "5")
+                        addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                        addOption("--geo-bypass")
+                        if (isPinterest) {
+                            addOption("--referer", "https://www.pinterest.com/")
+                        }
+                        if (overrideExtractorArgs.isNotBlank()) {
+                            addOption("--extractor-args", overrideExtractorArgs)
+                        }
+                        if (isTrimmed) {
+                            addOption("--download-sections", "*${formatHms(req.trimStartSec)}-${formatHms(req.trimEndSec)}")
+                        }
+                        addOption("-f", audioFormatExpr)
+                    }
 
-                    if (videoPart != null && audioParts.isNotEmpty()) {
-                        val muxOut = File(jobDir, "media_muxed.mp4")
-                        if (muxTracksWithMediaMuxer(videoPart, audioParts, muxOut, jobCancel) && muxOut.exists() && muxOut.length() > 0L) {
-                            return muxOut
+                    YoutubeDL.getInstance().execute(audioReq, processId) { progress, _, _ ->
+                        if (jobCancel.get()) return@execute
+                        if (progress >= 0f) {
+                            val pct = (progress / 100f).coerceIn(0f, 1f)
+                            val text = "Fetching audio: ${progress.toInt()}%"
+                            _uiState.update { it.copy(progressPercent = pct, progressText = text) }
+                            postThrottledProgressNotification(req, progress.toInt(), text, false)
                         }
                     }
 
-                    // If single non-fragment file already has audio (e.g., progressive 360p / Pinterest MP4)
-                    return inspected.firstOrNull { (_, info) -> info.hasVideo && info.hasAudio }?.first
-                        ?: mergedProper?.takeIf { produced.size == 1 }
+                    val audioExts = setOf("m4a", "opus", "webm", "mp3", "aac", "ogg", "mp4")
+                    audioRescueDir.listFiles()?.toList().orEmpty()
+                        .filter { it.isFile && it.length() > 0L && it.extension.lowercase() in audioExts }
+                        .firstOrNull { inspectMediaTracks(it).hasAudio }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Audio rescue download failed: ${e.message}")
+                    null
+                } finally {
+                    if (currentProcessId == processId) currentProcessId = null
                 }
-
-                return mergedProper ?: produced.firstOrNull()
             }
 
-            runYtDlpAttempt(withThumbnail = req.embedThumbnail, includeSubtitles = true)
+            fun tryMergeVideoAndAudio(videoPart: File, audioParts: List<File>, preferMkv: Boolean): File? {
+                if (audioParts.isEmpty() || !videoPart.exists() || videoPart.length() <= 0L) return null
+                _uiState.update { it.copy(progressText = "Muxing video & audio...") }
+                postThrottledProgressNotification(req, 0, "Muxing video & audio...", true)
+
+                val vExt = videoPart.extension.lowercase()
+                val anyOpusOrWebmAudio = audioParts.any { it.extension.lowercase() in setOf("opus", "webm", "ogg") }
+                val outExt = if (preferMkv || vExt in setOf("webm", "mkv")) "mkv" else "mp4"
+                val muxOutFfmpeg = File(jobDir, "media_muxed_ff.$outExt")
+
+                // 1. Primary: direct libffmpeg.so mux (stream-copy first; if MP4 + incompatible audio, transcode audio to AAC)
+                val needsAacTranscode = outExt == "mp4" && anyOpusOrWebmAudio
+                if (muxTracksWithFfmpeg(videoPart, audioParts, muxOutFfmpeg, transcodeAudioToAac = needsAacTranscode, jobCancel = jobCancel) &&
+                    muxOutFfmpeg.exists() && muxOutFfmpeg.length() > 0L &&
+                    inspectMediaTracks(muxOutFfmpeg).hasAudio
+                ) {
+                    return muxOutFfmpeg
+                }
+
+                // 1b. If MP4 stream-copy failed, retry MKV stream-copy via libffmpeg.so
+                if (outExt != "mkv" && !jobCancel.get()) {
+                    val muxOutMkv = File(jobDir, "media_muxed_ff.mkv")
+                    if (muxTracksWithFfmpeg(videoPart, audioParts, muxOutMkv, transcodeAudioToAac = false, jobCancel = jobCancel) &&
+                        muxOutMkv.exists() && muxOutMkv.length() > 0L &&
+                        inspectMediaTracks(muxOutMkv).hasAudio
+                    ) {
+                        return muxOutMkv
+                    }
+                }
+
+                // 1c. If copy failed due to bitstream quirk, transcode audio to AAC into MP4
+                if (!needsAacTranscode && !jobCancel.get()) {
+                    val muxOutAac = File(jobDir, "media_muxed_aac.mp4")
+                    if (muxTracksWithFfmpeg(videoPart, audioParts, muxOutAac, transcodeAudioToAac = true, jobCancel = jobCancel) &&
+                        muxOutAac.exists() && muxOutAac.length() > 0L &&
+                        inspectMediaTracks(muxOutAac).hasAudio
+                    ) {
+                        return muxOutAac
+                    }
+                }
+
+                // 2. Backup: Android MediaMuxer (supports both MP4 H.264/HEVC+AAC and WebM VP8/VP9+Opus/Vorbis)
+                if (!jobCancel.get()) {
+                    val muxOutNativeMp4 = File(jobDir, "media_muxed_mm.mp4")
+                    if (muxTracksWithMediaMuxer(videoPart, audioParts, muxOutNativeMp4, isWebm = false, jobCancel = jobCancel) &&
+                        muxOutNativeMp4.exists() && muxOutNativeMp4.length() > 0L &&
+                        inspectMediaTracks(muxOutNativeMp4).hasAudio
+                    ) {
+                        return muxOutNativeMp4
+                    }
+                    val muxOutNativeWebm = File(jobDir, "media_muxed_mm.webm")
+                    if (muxTracksWithMediaMuxer(videoPart, audioParts, muxOutNativeWebm, isWebm = true, jobCancel = jobCancel) &&
+                        muxOutNativeWebm.exists() && muxOutNativeWebm.length() > 0L &&
+                        inspectMediaTracks(muxOutNativeWebm).hasAudio
+                    ) {
+                        return muxOutNativeWebm
+                    }
+                }
+
+                return null
+            }
+
+            fun resolveJobOutputFiles(): Pair<File?, File?> {
+                val mediaExts = setOf("mp4", "mkv", "webm", "m4a", "mp3", "opus", "aac", "ogg")
+                val produced = jobDir.listFiles()?.toList().orEmpty()
+                    .filter { it.isFile && it.length() > 0L && it.extension.lowercase() in mediaExts }
+                if (produced.isEmpty()) return null to null
+
+                if (req.isAudio) {
+                    val fragmentRegex = Regex(".*\\.f\\d+.*", RegexOption.IGNORE_CASE)
+                    val merged = produced.firstOrNull { !fragmentRegex.matches(it.nameWithoutExtension) } ?: produced.firstOrNull()
+                    return merged to null
+                }
+
+                val fragmentRegex = Regex(".*\\.f\\d+.*", RegexOption.IGNORE_CASE)
+                val inspected = produced.map { it to inspectMediaTracks(it) }
+                // 1. Prefer any already-merged file that genuinely has both video AND audio (verified via MediaExtractor + FFmpeg).
+                val completeWithAudio = inspected.firstOrNull { (f, info) ->
+                    !fragmentRegex.matches(f.nameWithoutExtension) && info.hasVideo && info.hasAudio
+                }?.first ?: inspected.firstOrNull { (_, info) ->
+                    info.hasVideo && info.hasAudio
+                }?.first
+                if (completeWithAudio != null) {
+                    return completeWithAudio to null
+                }
+
+                // 2. Separate video-only + audio-only files left in jobDir -> mux them ourselves!
+                val videoPart = inspected.firstOrNull { (_, info) -> info.hasVideo && !info.hasAudio }?.first
+                    ?: produced.firstOrNull { it.extension.lowercase() in setOf("mp4", "mkv", "webm") && fragmentRegex.matches(it.nameWithoutExtension) }
+                val audioParts = inspected.filter { (_, info) -> info.hasAudio && !info.hasVideo }.map { it.first }
+                    .ifEmpty { produced.filter { it.extension.lowercase() in setOf("m4a", "opus", "mp3", "aac", "ogg") } }
+
+                if (videoPart != null && audioParts.isNotEmpty()) {
+                    val merged = tryMergeVideoAndAudio(videoPart, audioParts, preferMkv = baseUsesMkv)
+                    if (merged != null) return merged to null
+                }
+
+                // 3. Do NOT accept a video-only file as complete! Return it as second element for Audio-Rescue.
+                val silentVideoOnly = inspected.firstOrNull { (_, info) -> info.hasVideo && !info.hasAudio }?.first
+                return null to silentVideoOnly
+            }
+
+            fun stashSilentVideoIfBetter(candidate: File?) {
+                if (candidate == null || !candidate.exists() || candidate.length() <= 0L) return
+                val currentSize = stashedVideoOnly?.length() ?: 0L
+                if (candidate.length() > currentSize) {
+                    val dest = File(stashDir, "video_only.${candidate.extension.ifBlank { "mp4" }}")
+                    runCatching {
+                        candidate.copyTo(dest, overwrite = true)
+                        stashedVideoOnly = dest
+                    }
+                }
+            }
+
+            // --- Attempt 1: requested format & container ---
+            runYtDlpAttempt(
+                withThumbnail = req.embedThumbnail,
+                includeSubtitles = true,
+                useRigidFormat = true,
+                forceMkv = baseUsesMkv,
+                overrideExtractorArgs = req.extractorArgs
+            )
 
             if (jobCancel.get()) {
                 updateHistoryStatus(req.id, "Cancelled", isSuccess = false)
@@ -808,21 +996,76 @@ class MediaDownloadService : Service() {
                 return
             }
 
-            downloadedMediaFile = resolveJobOutputFiles()
+            val (attempt1Ok, attempt1Silent) = resolveJobOutputFiles()
+            downloadedMediaFile = attempt1Ok
+            stashSilentVideoIfBetter(attempt1Silent)
 
-            // Retry once cleanly without thumbnail/sub embed if attempt 1 produced no usable merged file
-            if (downloadedMediaFile == null && (req.embedThumbnail || req.selectedSubtitles.isNotEmpty()) && !jobCancel.get()) {
-                lastErrorMsg = ""
-                clearDirectoryContents(jobDir)
-                _uiState.update { it.copy(progressText = "Retrying download...") }
-                postThrottledProgressNotification(req, 0, "Retrying download...", true)
-                runYtDlpAttempt(withThumbnail = false, includeSubtitles = false)
-                downloadedMediaFile = resolveJobOutputFiles()
+            // Capture any downloaded subtitles before cleanup
+            val producedAfterAttempt1 = jobDir.listFiles()?.toList().orEmpty()
+            downloadedSubFile = producedAfterAttempt1.firstOrNull { f ->
+                f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("srt", "vtt")
             }
 
-            val producedAll = jobDir.listFiles()?.toList().orEmpty()
-            downloadedSubFile = producedAll.firstOrNull { f ->
-                f.isFile && f.length() > 0L && f.extension.lowercase() in setOf("srt", "vtt")
+            // --- Audio Rescue on Attempt 1's video-only file ---
+            if (downloadedMediaFile == null && !req.isAudio && stashedVideoOnly != null && !jobCancel.get()) {
+                audioRescueAttempted = true
+                val rescuedAudio = downloadBestAudioOnly(req.extractorArgs)
+                    ?: if (isYouTube && !jobCancel.get()) downloadBestAudioOnly("youtube:player_client=android,ios,web") else null
+                if (rescuedAudio != null) {
+                    downloadedMediaFile = tryMergeVideoAndAudio(stashedVideoOnly!!, listOf(rescuedAudio), preferMkv = baseUsesMkv)
+                }
+            }
+
+            // --- Attempt 2: clean flexible retry in MKV (no thumbnail/sub embed, no rigid formatId) ---
+            if (downloadedMediaFile == null && !jobCancel.get()) {
+                lastErrorMsg = ""
+                clearDirectoryContents(jobDir)
+                _uiState.update { it.copy(progressText = "Retrying with best compatible video & audio...") }
+                postThrottledProgressNotification(req, 0, "Retrying with compatible audio...", true)
+                runYtDlpAttempt(
+                    withThumbnail = false,
+                    includeSubtitles = false,
+                    useRigidFormat = false,
+                    forceMkv = !req.isAudio,
+                    overrideExtractorArgs = ""
+                )
+                val (attempt2Ok, attempt2Silent) = resolveJobOutputFiles()
+                downloadedMediaFile = attempt2Ok
+                stashSilentVideoIfBetter(attempt2Silent)
+
+                if (downloadedMediaFile == null && !req.isAudio && stashedVideoOnly != null && !jobCancel.get() && !audioRescueAttempted) {
+                    audioRescueAttempted = true
+                    val rescuedAudio = downloadBestAudioOnly("")
+                    if (rescuedAudio != null) {
+                        downloadedMediaFile = tryMergeVideoAndAudio(stashedVideoOnly!!, listOf(rescuedAudio), preferMkv = true)
+                    }
+                }
+            }
+
+            // --- Attempt 3 (YouTube): alternate client (android,web) in MKV ---
+            if (downloadedMediaFile == null && !req.isAudio && isYouTube && !jobCancel.get()) {
+                lastErrorMsg = ""
+                clearDirectoryContents(jobDir)
+                _uiState.update { it.copy(progressText = "Trying alternate YouTube client...") }
+                postThrottledProgressNotification(req, 0, "Trying alternate YouTube client...", true)
+                runYtDlpAttempt(
+                    withThumbnail = false,
+                    includeSubtitles = false,
+                    useRigidFormat = false,
+                    forceMkv = true,
+                    overrideExtractorArgs = "youtube:player_client=android,web"
+                )
+                val (attempt3Ok, attempt3Silent) = resolveJobOutputFiles()
+                downloadedMediaFile = attempt3Ok
+                stashSilentVideoIfBetter(attempt3Silent)
+
+                if (downloadedMediaFile == null && stashedVideoOnly != null && !jobCancel.get()) {
+                    val rescuedAudio = downloadBestAudioOnly("youtube:player_client=android,web")
+                        ?: downloadBestAudioOnly("youtube:player_client=ios")
+                    if (rescuedAudio != null) {
+                        downloadedMediaFile = tryMergeVideoAndAudio(stashedVideoOnly!!, listOf(rescuedAudio), preferMkv = true)
+                    }
+                }
             }
 
             // Direct progressive HTTP stream fallback (includes direct Pinterest v1.pinimg.com MP4 links)
@@ -891,6 +1134,13 @@ class MediaDownloadService : Service() {
                 }
             }
 
+            // For non-YouTube sources (e.g. silent Pinterest GIF/clip), allow saving the video-only file with clear label.
+            // For YouTube, never silently report "Download Complete" for a mute video!
+            if (downloadedMediaFile == null && !req.isAudio && !isYouTube && stashedVideoOnly != null && !jobCancel.get()) {
+                downloadedMediaFile = stashedVideoOnly
+                savedWithoutAudio = true
+            }
+
             if (jobCancel.get()) {
                 updateHistoryStatus(req.id, "Cancelled", isSuccess = false)
                 postCompletionNotification(
@@ -921,15 +1171,16 @@ class MediaDownloadService : Service() {
                 if (saveResult != null) {
                     val (savedLocation, playableUri, subSaved) = saveResult
                     val subNote = if (subSaved) " (with CC)" else ""
+                    val audioNote = if (savedWithoutAudio) " (no audio)" else ""
                     updateHistoryStatus(
                         jobId = req.id,
-                        status = "Saved to $savedLocation$subNote",
+                        status = "Saved to $savedLocation$subNote$audioNote",
                         isSuccess = true,
                         savedUri = playableUri
                     )
                     postCompletionNotification(
                         title = "Download Complete",
-                        message = "$finalName saved to $savedLocation",
+                        message = "$finalName saved to $savedLocation$audioNote",
                         isSuccess = true,
                         playableUri = playableUri,
                         mediaTitle = req.title
@@ -945,7 +1196,12 @@ class MediaDownloadService : Service() {
                     )
                 }
             } else {
-                val reason = lastErrorMsg.ifBlank { "Network or extraction error. Try OTA Update." }
+                val reason = when {
+                    isYouTube && stashedVideoOnly != null ->
+                        "Could not merge audio track for this quality. Try OTA Update or a different resolution."
+                    lastErrorMsg.isNotBlank() -> lastErrorMsg
+                    else -> "Network or extraction error. Try OTA Update."
+                }
                 updateHistoryStatus(req.id, "Failed: $reason", isSuccess = false)
                 postCompletionNotification(
                     title = "Download Failed",
@@ -968,14 +1224,37 @@ class MediaDownloadService : Service() {
             )
         } finally {
             jobDir.deleteRecursively()
+            audioRescueDir.deleteRecursively()
+            stashDir.deleteRecursively()
         }
     }
 
     private data class TrackInspection(val hasVideo: Boolean, val hasAudio: Boolean)
 
+    private fun probeTracksWithFfmpeg(file: File): TrackInspection? {
+        val ffmpegBin = ExtractionEngine.resolveFfmpegExecutable(applicationContext) ?: return null
+        if (!ffmpegBin.exists() || !ffmpegBin.canExecute()) return null
+        return try {
+            val pb = ProcessBuilder(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath)
+                .redirectErrorStream(true)
+            pb.environment().putAll(ExtractionEngine.buildFfmpegEnvironment(applicationContext))
+            val proc = pb.start()
+            val output = proc.inputStream.bufferedReader().use { it.readText() }
+            proc.waitFor(10, TimeUnit.SECONDS)
+            runCatching { proc.destroy() }
+            val hasVideo = Regex("""Stream #\d+:\d+.*:\s*Video:""").containsMatchIn(output)
+            val hasAudio = Regex("""Stream #\d+:\d+.*:\s*Audio:""").containsMatchIn(output)
+            TrackInspection(hasVideo = hasVideo, hasAudio = hasAudio)
+        } catch (e: Throwable) {
+            Log.w(TAG, "FFmpeg probe failed for ${file.name}: ${e.message}")
+            null
+        }
+    }
+
     private fun inspectMediaTracks(file: File): TrackInspection {
         var hasVideo = false
         var hasAudio = false
+        var extractorFailed = false
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(file.absolutePath)
@@ -985,33 +1264,129 @@ class MediaDownloadService : Service() {
                 if (mime.startsWith("audio/")) hasAudio = true
             }
         } catch (e: Throwable) {
+            extractorFailed = true
             Log.w(TAG, "Track inspect failed for ${file.name}: ${e.message}")
         } finally {
             runCatching { extractor.release() }
         }
+        // Double-check with libffmpeg.so whenever MediaExtractor failed or reported no audio
+        // (MediaExtractor often misses Opus/AV1/MKV audio tracks on Android).
+        if (extractorFailed || !hasAudio) {
+            val ffProbe = probeTracksWithFfmpeg(file)
+            if (ffProbe != null) {
+                hasVideo = hasVideo || ffProbe.hasVideo
+                hasAudio = hasAudio || ffProbe.hasAudio
+            }
+        }
         return TrackInspection(hasVideo = hasVideo, hasAudio = hasAudio)
     }
 
-    private fun isMp4MuxerCompatibleMime(mime: String): Boolean {
-        return mime == "video/avc" ||
-            mime == "video/hevc" ||
-            mime == "video/mp4v-es" ||
-            mime == "video/3gpp" ||
-            mime == "audio/mp4a-latm" ||
-            mime == "audio/3gpp" ||
-            mime == "audio/amr-wb"
+    private fun muxTracksWithFfmpeg(
+        videoFile: File,
+        audioFiles: List<File>,
+        outputFile: File,
+        transcodeAudioToAac: Boolean,
+        jobCancel: AtomicBoolean
+    ): Boolean {
+        if (jobCancel.get()) return false
+        val ffmpegBin = ExtractionEngine.resolveFfmpegExecutable(applicationContext) ?: return false
+        if (!ffmpegBin.exists() || !ffmpegBin.canExecute()) return false
+        runCatching { if (outputFile.exists()) outputFile.delete() }
+
+        val cmd = mutableListOf(
+            ffmpegBin.absolutePath,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", videoFile.absolutePath
+        )
+        audioFiles.forEach { af ->
+            cmd.add("-i")
+            cmd.add(af.absolutePath)
+        }
+        cmd.add("-map")
+        cmd.add("0:v:0")
+        for (idx in audioFiles.indices) {
+            cmd.add("-map")
+            cmd.add("${idx + 1}:a:0")
+        }
+        cmd.add("-c:v")
+        cmd.add("copy")
+        if (transcodeAudioToAac) {
+            cmd.add("-c:a")
+            cmd.add("aac")
+            cmd.add("-b:a")
+            cmd.add("192k")
+        } else {
+            cmd.add("-c:a")
+            cmd.add("copy")
+        }
+        if (outputFile.extension.equals("mp4", ignoreCase = true)) {
+            cmd.add("-movflags")
+            cmd.add("+faststart")
+        }
+        cmd.add(outputFile.absolutePath)
+
+        var proc: Process? = null
+        return try {
+            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+            pb.environment().putAll(ExtractionEngine.buildFfmpegEnvironment(applicationContext))
+            proc = pb.start()
+            currentFfmpegProcess = proc
+            // Drain output so ffmpeg never blocks on a full pipe buffer
+            val errOut = proc.inputStream.bufferedReader().use { it.readText() }
+            val exitCode = proc.waitFor()
+            if (exitCode != 0 || jobCancel.get()) {
+                Log.w(TAG, "FFmpeg mux exited $exitCode: ${errOut.take(300)}")
+                runCatching { outputFile.delete() }
+                false
+            } else {
+                outputFile.exists() && outputFile.length() > 0L
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "FFmpeg mux error: ${e.message}")
+            runCatching { outputFile.delete() }
+            false
+        } finally {
+            if (currentFfmpegProcess === proc) currentFfmpegProcess = null
+            runCatching { proc?.destroy() }
+        }
+    }
+
+    private fun isMuxerCompatibleMime(mime: String, isWebm: Boolean): Boolean {
+        return if (isWebm) {
+            mime == "video/x-vnd.on2.vp8" ||
+                mime == "video/x-vnd.on2.vp9" ||
+                mime == "audio/opus" ||
+                mime == "audio/vorbis"
+        } else {
+            mime == "video/avc" ||
+                mime == "video/hevc" ||
+                mime == "video/mp4v-es" ||
+                mime == "video/3gpp" ||
+                mime == "audio/mp4a-latm" ||
+                mime == "audio/3gpp" ||
+                mime == "audio/amr-wb"
+        }
     }
 
     private fun muxTracksWithMediaMuxer(
         videoFile: File,
         audioFiles: List<File>,
         outputFile: File,
+        isWebm: Boolean = false,
         jobCancel: AtomicBoolean
     ): Boolean {
+        runCatching { if (outputFile.exists()) outputFile.delete() }
+        val muxerFormat = if (isWebm) {
+            MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+        } else {
+            MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+        }
         val muxer = try {
-            MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            MediaMuxer(outputFile.absolutePath, muxerFormat)
         } catch (e: Throwable) {
-            Log.w(TAG, "MediaMuxer init failed: ${e.message}")
+            Log.w(TAG, "MediaMuxer init failed (webm=$isWebm): ${e.message}")
             return false
         }
 
@@ -1023,7 +1398,7 @@ class MediaDownloadService : Service() {
             for (i in 0 until videoExtractor.trackCount) {
                 val fmt = videoExtractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/") && isMp4MuxerCompatibleMime(mime)) {
+                if (mime.startsWith("video/") && isMuxerCompatibleMime(mime, isWebm)) {
                     videoExtractor.selectTrack(i)
                     val outTrackIdx = muxer.addTrack(fmt)
                     extractors.add(videoExtractor to outTrackIdx)
@@ -1045,7 +1420,7 @@ class MediaDownloadService : Service() {
                     for (i in 0 until audioExtractor.trackCount) {
                         val fmt = audioExtractor.getTrackFormat(i)
                         val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                        if (mime.startsWith("audio/") && isMp4MuxerCompatibleMime(mime)) {
+                        if (mime.startsWith("audio/") && isMuxerCompatibleMime(mime, isWebm)) {
                             audioExtractor.selectTrack(i)
                             val outTrackIdx = muxer.addTrack(fmt)
                             extractors.add(audioExtractor to outTrackIdx)
@@ -1105,7 +1480,7 @@ class MediaDownloadService : Service() {
             }
             !jobCancel.get()
         } catch (e: Throwable) {
-            Log.w(TAG, "MediaMuxer merge error: ${e.message}", e)
+            Log.w(TAG, "MediaMuxer merge error (webm=$isWebm): ${e.message}", e)
             runCatching { outputFile.delete() }
             false
         } finally {

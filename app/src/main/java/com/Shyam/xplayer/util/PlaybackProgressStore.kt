@@ -2,6 +2,7 @@ package com.Shyam.xplayer.util
 
 import android.content.Context
 import java.io.File
+import java.util.Locale
 
 data class UnfinishedVideoInfo(
     val path: String,
@@ -112,6 +113,6 @@ object PlaybackProgressStore {
         val h = totalSec / 3600L
         val m = (totalSec % 3600L) / 60L
         val s = totalSec % 60L
-        return if (h > 0L) String.format("%02d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+        return if (h > 0L) String.format(Locale.US, "%02d:%02d:%02d", h, m, s) else String.format(Locale.US, "%02d:%02d", m, s)
     }
 }

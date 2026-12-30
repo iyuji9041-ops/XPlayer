@@ -101,14 +101,29 @@ object ExtractionEngine {
     fun resolveFfmpegExecutable(context: Context): File? {
         val appCtx = context.applicationContext
         ensureInitialized(appCtx)
+        // Android 10+ (API 29+) only allows executing binaries inside nativeLibraryDir (W^X / SELinux)
         val candidates = listOf(
+            File(appCtx.applicationInfo.nativeLibraryDir, "libffmpeg.so"),
             File(appCtx.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
             File(appCtx.noBackupFilesDir, "youtubedl-android/ffmpeg/usr/bin/ffmpeg"),
-            File(appCtx.noBackupFilesDir, "youtubedl-android/bin/ffmpeg"),
-            File(appCtx.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+            File(appCtx.noBackupFilesDir, "youtubedl-android/bin/ffmpeg")
         )
         return candidates.firstOrNull { it.exists() && it.length() > 0L && it.canExecute() }
             ?: candidates.firstOrNull { it.exists() && it.length() > 0L }
+    }
+
+    fun buildFfmpegEnvironment(context: Context): Map<String, String> {
+        val appCtx = context.applicationContext
+        val packagesDir = File(File(appCtx.noBackupFilesDir, "youtubedl-android"), "packages")
+        val ldPaths = listOf(
+            File(packagesDir, "python/usr/lib").absolutePath,
+            File(packagesDir, "ffmpeg/usr/lib").absolutePath,
+            File(packagesDir, "aria2c/usr/lib").absolutePath
+        ).joinToString(":")
+        return mapOf(
+            "LD_LIBRARY_PATH" to ldPaths,
+            "TMPDIR" to appCtx.cacheDir.absolutePath
+        )
     }
 
     fun getInstalledVersion(context: Context): String {
@@ -332,11 +347,13 @@ object ExtractionEngine {
 
         // 1. Primary extraction via yt-dlp --dump-single-json
         try {
+            var usedExtractorArgs = ""
             val json = try {
                 runYtDlpJsonDump(cleanUrl)
             } catch (firstErr: Throwable) {
                 if (ytId != null) {
-                    runYtDlpJsonDump(cleanUrl, "youtube:player_client=android,ios,web")
+                    usedExtractorArgs = "youtube:player_client=android,ios,web"
+                    runYtDlpJsonDump(cleanUrl, usedExtractorArgs)
                 } else {
                     throw firstErr
                 }
@@ -537,9 +554,9 @@ object ExtractionEngine {
                     val best = candidates.maxWithOrNull(
                         compareBy<RawFmt>(
                             { it.ext == "mp4" },
+                            { it.vcodec.startsWith("avc1") },
                             { it.fileSizeExact > 0L },
                             { it.fileSizeApprox > 0L },
-                            { it.vcodec.startsWith("avc1") },
                             { it.hasAudio },
                             { it.tbr }
                         )
@@ -589,7 +606,18 @@ object ExtractionEngine {
                         height > 0 -> "${height}p SD"
                         else -> "Original Quality"
                     }
-                    val containerTag = if (best.hasAudio) best.ext.uppercase() else "MP4"
+                    val needsMkv = !best.hasAudio && (
+                        best.vcodec.startsWith("vp", true) ||
+                            best.vcodec.startsWith("av01", true) ||
+                            best.ext.equals("webm", true) ||
+                            bestAudioForMerge?.format.equals("OPUS", true) ||
+                            bestAudioForMerge?.format.equals("WEBM", true)
+                        )
+                    val containerTag = when {
+                        best.hasAudio -> best.ext.uppercase()
+                        needsMkv -> "MKV"
+                        else -> "MP4"
+                    }
                     YouTubeVideoQuality(
                         qualityLabel = qualityText,
                         height = height,
@@ -662,7 +690,8 @@ object ExtractionEngine {
                     subtitles = extractedSubtitles,
                     chapters = chaptersList,
                     hasMultiAudio = dubbedAudioTracks.size > 1,
-                    sourceUrl = cleanUrl
+                    sourceUrl = cleanUrl,
+                    extractorArgs = usedExtractorArgs
                 )
                 putCached(cleanUrl, rawUrl, resultItem)
                 putCached(sanitized, rawUrl, resultItem)
